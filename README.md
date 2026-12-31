@@ -1,0 +1,185 @@
+# Picta
+
+A **3.7 MB, zero-dependency, pure-Rust 2D typography & image composition engine** with a deterministic **Visual & Aesthetic Oracle** — built for AI coding agents.
+
+Image generators excel at lighting and texture, but break Chinese/Latin typography and require re-rolling on every text edit. Picta is the deterministic **typography & finishing layer**: pass a real photograph or clean backdrop, compile a compact indent+pipe DSL into PNG/JPG/WebP in milliseconds, and get a `<200`-token diagnostic JSON so agents self-correct without guessing pixel coordinates.
+
+![Picta Editorial Photo Poster](examples/editorial_photo_poster.png)
+
+---
+
+## Why Picta?
+
+| Approach | Footprint | Layout & Typography | AI Self-Correction |
+| :--- | :--- | :--- | :--- |
+| **ImageMagick CLI** | ~100 MB+ external delegates | Manual pixel math & fragile `-gravity` stack | Silent visual failures |
+| **Headless Chromium** | ~300 MB+ browser runtime | Full CSS (heavy cold start) | Requires vision-model screenshots |
+| **Raw SVG** | Lightweight | No auto-wrap / no Flexbox (blind `x,y` guessing) | Clipping & overlap unseen |
+| **Picta** | **~3.7 MB single binary** | **`taffy` Flexbox + print typography (`serif`, `vertical`, `tracking`, `balance`) + `@auto`** | **Deterministic pixel, WCAG & aesthetic JSON oracle** |
+
+![Picta Presets Gallery](examples/presets_gallery.png)
+
+---
+
+## Installation Guide / 安装指南
+
+Requires Rust (`rustc` / `cargo`, 1.75+). No ImageMagick, no Node.js, no headless browser.
+
+### Option 1: Install directly from GitHub (Recommended)
+```bash
+cargo install --git https://github.com/90574/picta
+picta --help
+```
+
+### Option 2: Build from source
+```bash
+git clone https://github.com/90574/picta.git
+cd picta
+cargo build --release
+# Binary: target/release/picta (~3.7 MB with bundled DejaVu Sans fallback)
+
+# Optional: install into ~/.cargo/bin
+cargo install --path .
+
+# Optional bare build without embedded fallback font (~3.0 MB):
+cargo build --release --no-default-features
+```
+
+### Quick CLI Check
+```bash
+# Render an editorial poster with strict Visual & Aesthetic Oracle
+picta render examples/editorial_photo_poster.picta -o out.png --strict
+
+# Export one vertical-CJK poster across multiple platform aspect ratios at once
+picta render examples/showcase_vertical_poster.picta -o out.png --presets poster,og,square --strict
+
+# Read DSL from stdin
+cat examples/demo.picta | picta render - -o demo.png
+
+# Dry-run layout & Oracle without writing files
+picta inspect examples/editorial_photo_poster.picta --strict
+
+# Probe a photo for palette, quietest 3x3 @anchor zones, and an editable DSL scaffold
+picta probe examples/assets/arch_light.jpg --scaffold
+picta probe examples/assets/misty_sea.jpg --scaffold=vertical
+```
+
+---
+
+## Guide for AI Agents / 给 AI 的说明书
+
+Picta ships with **three integration modes** so any coding agent (Claude Code, Codex, Cursor, Antigravity, DSH, OpenCode, etc.) can write valid, legible 2D graphics on Turn 1.
+
+### 1. Install as an Agent Skill (Recommended)
+Copy [SKILL.md](SKILL.md) into your agent's skills directory — it contains the full compact DSL reference, workflow, and open-ended design starting points:
+```bash
+# Universal (~/.agents/skills — Antigravity, Codex, OpenCode, etc.)
+mkdir -p ~/.agents/skills/picta
+cp SKILL.md ~/.agents/skills/picta/SKILL.md
+
+# Claude Code
+mkdir -p ~/.claude/skills/picta
+cp SKILL.md ~/.claude/skills/picta/SKILL.md
+```
+
+### 2. Connect as an MCP Server (Zero-Install Protocol)
+Picta exposes **3 minimal tools** (`render`, `inspect`, `probe`) over synchronous stdio JSON-RPC 2.0:
+```json
+{
+  "mcpServers": {
+    "picta": {
+      "command": "picta",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+*(If `picta` is not on your `PATH`, replace `"picta"` with the absolute path to `target/release/picta`.)*
+
+MCP tool signatures:
+- `probe({ path, base_dir?, scaffold?: true | "auto" | "vertical" | "cinema" })` — deterministic palette + 3×3 quiet zones + optional editable DSL scaffold (0 vision tokens).
+- `inspect({ dsl, base_dir?, preset?, strict? })` — layout boxes + Oracle diagnostics in memory.
+- `render({ dsl, output, debug_output?, base_dir?, preset?, strict? })` — renders PNG/JPG/WebP + returns diagnostic JSON.
+
+### 3. Copy-Paste Instructions for Any AI / 给 AI 直接复制的说明词
+If your agent does not support Skills or MCP, paste this block into your prompt or project `AGENTS.md` / `CLAUDE.md`:
+
+```markdown
+When creating or composing 2D posters, covers, banners, OG images, or annotated graphics, use the `picta` CLI (see `SKILL.md` for full grammar):
+1. If composing over an existing photo/backdrop, run `picta probe <photo> --scaffold` (or `--scaffold=vertical` / `--scaffold=cinema`) first to inspect its palette, quietest 3×3 zones, and get a clean editable DSL starting point without spending vision tokens.
+2. Write compact 2-space indented Picta DSL (pipe via stdin with `picta render - -o out.png --strict`, or export multiple aspect ratios with `--presets poster,og,xhs,square,wechat,banner`).
+3. Prefer frameless typography directly in the image's quiet negative space (`serif`, `weight=light..bold`, `tracking`, `vertical`, `balance`, `palette(dark|accent|light)`, `color=auto`, `fit`) instead of stacking generic neon glass cards and pill badges — while feeling free to explore any layout that fits the brief.
+4. Read the returned JSON diagnostics: if `status` is `"warning"` or `"error"`, apply the quantitative `diagnostics[].fix` values (exact `size=N`, `scrim(0.xx)`, `+Npx` shift) and re-render until `status` is `"ok"`. Pass `--debug dbg.png` whenever you want bounding boxes annotated visually.
+```
+
+---
+
+## DSL at a Glance
+
+```text
+canvas poster #d8dce0
+  img "assets/misty_sea.jpg" fit=cover focus=auto | fade(bottom, 0.26, #1b232888)
+  text "雾海与孤礁\n「冬日清晨」" @top-left margin=64,68 size=64 serif light vertical tracking=8 line-height=1.55 color=#1d2327
+  text "WINTER  RECITAL" @top-right margin=72,64 size=11 weight=medium tracking=3.5 color=#333c42
+  col @bottom-left margin=48,68 gap=4
+    text "2026.12.19  19:30" size=14 weight=medium tracking=2 color=#f4f6f7
+    text "小樽运河旧仓库 · 第三厅" size=14 serif weight=light tracking=1.2 color=#eef2f4
+```
+
+![Picta AI Slop vs Print Typography](examples/v02_human_vs_ai.png)
+
+- **8 Primitives**: `canvas`, `col`, `row`, `rect`, `img`, `text`, plus lightweight vector **`icon`** (30 built-in 24×24 icons + custom SVG `path="M..."`), **`sparkline`** (Catmull-Rom smooth trend curve + gradient fill), and **`bar`**
+- **10 Canvas Presets**: `og` (`1200x630`), `xhs` (`1080x1440`), `bili` (`1920x1080`), `square` (`1080x1080`), `story` (`1080x1920`), `poster` (`900x1200`), `portrait` (`1080x1350`), `wechat` (`900x383`), `banner` (`1500x500`), `a4` (`1240x1754`) — plus arbitrary `WxH` and one-command `--presets` multi-export
+- **Smart Composition**: `taffy` Flexbox + 10 explicit anchors + 5 smart auto-avoidance anchors (`@auto`, `@auto-top/bottom/left/right`) + saliency-aware `img focus=auto` cover cropping
+- **Image-Harmonized Palette**: `palette(dominant|accent|dark|light[, alpha])` pulls cohesive surface & accent tokens directly from the photograph into any color slot
+- **Print Typography & Guarantees**: `vertical` traditional right-to-left CJK columns (with automatic vertical punctuation), `serif` (OS serif / Songti CJK), multi-level `weight`, `tracking` (`px`/`em`), `balance`, inline `**accent**` & `==highlight==`, `color=auto`, `fit`, and `| scrim(auto)`
+- **Visual Polish Filters**: linear gradients `grad(#a,#b,135deg)` + 11 pipe filters (`blur`, `dim`, `tint`, `opacity`, `round`, `grayscale`, `fade`, `glass`, `shadow`, `grain`, `scrim`)
+- **Reference Scaffold (`probe --scaffold`)**: deterministically infers palette, background style, and layout archetype (`auto`, `vertical`, `cinema`) into an editable Picta DSL skeleton
+
+---
+
+## Deterministic Visual & Aesthetic Oracle
+
+Every `render` / `inspect` call returns compact JSON:
+```json
+{
+  "status": "warning",
+  "size": [1200, 630],
+  "output": "out.png",
+  "diagnostics": [
+    {
+      "node": "text#10",
+      "rule": "text_contrast",
+      "severity": "warning",
+      "detail": "Contrast 3.45:1 < 4.5:1",
+      "fix": "Add | scrim(0.35) on this text, | dim(0.16) on backdrop, or use color=auto."
+    }
+  ]
+}
+```
+
+Hard checks (with quantitative `fix` values):
+1. **`clipping`** — overflows canvas or explicit parent bounds (computes exact shrunk `size=N`).
+2. **`overlap`** — sibling foreground nodes intersect (`>4px²`; computes exact `+Npx` separation).
+3. **`text_contrast`** — WCAG 2.1 luminance ratio sampled directly against rendered pixels (computes exact `scrim(0.xx)` / `dim(0.xx)`).
+4. **`blank_or_alpha`** — catches solid-color blank outputs or `>99%` transparent canvases.
+5. **`missing_glyph`** — catches missing or unrasterizable glyphs instead of drawing boxes (`□□□`).
+
+Advisory aesthetic checks (`severity: "hint"` by default; promoted to `"warning"` via `--strict` / MCP `strict: true`):
+6. **`upscale_blur`** — image rendered at `>1.5x` native resolution.
+7. **`orphan_line`** — multi-line headline ends with a tiny orphan line (suggests `balance`).
+8. **`tight_edge`** — foreground text sits too close to canvas edges.
+9. **`flat_hierarchy`** — multiple text blocks share nearly identical size and weight.
+10. **`box_in_box`** — nested box-in-box card/badge framing.
+11. **`pill_overload`** — `>=3` rounded pill badges cluttering the canvas.
+12. **`low_whitespace`** — foreground mass occupies `>68%` of canvas area.
+
+---
+
+## Architecture & Spec
+
+See [DESIGN.md](DESIGN.md) for grammar and architecture details, and [SKILL.md](SKILL.md) for the AI agent quick reference.
+
+## License
+
+MIT — see [LICENSE](LICENSE). The bundled fallback font (`assets/fallback.ttf`, DejaVu Sans) is distributed under the Bitstream Vera / DejaVu permissive license — see [assets/LICENSE-DejaVu.txt](assets/LICENSE-DejaVu.txt).

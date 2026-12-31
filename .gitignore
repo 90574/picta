@@ -1,0 +1,7 @@
+/target
+*.png
+*.jpg
+*.webp
+!examples/*.png
+!examples/assets/*.jpg
+.DS_Store

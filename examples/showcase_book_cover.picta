@@ -1,0 +1,20 @@
+# Example 2: Pure typographic Swiss/Japanese book cover & exhibition poster (900x1200, zero photo, zero PPT clichés)
+canvas 900x1200 #11211b
+  rect @fill bg=#11211b | grain(0.015)
+
+  # Single bold architectural mass block (asymmetric off-center plane, zero rounded corners/glow)
+  rect @top-right margin=0,0 w=360 h=520 bg=#d9d2c3
+    rect @bottom-left w=100 h=100 bg=#c2412d
+
+  # Quiet publication index at top-left on deep pine green
+  col @top-left margin=64,64 w=420 gap=8
+    text "建筑与光影丛书" size=15 serif weight=regular tracking=2 color=#d9d2c3
+    text "第四卷 · 2026" size=13 weight=light tracking=1.5 color=#9fb3a8
+
+  # Vertical rhythm & monumental book title printed directly in lower space
+  col @bottom-left margin=72,64 w=772 gap=26
+    text "冬日\n混凝土\n札记" size=96 serif weight=light tracking=4 line-height=1.12 color=#efeae0
+    rect w=100% h=1 bg=#d9d2c333
+    row w=100% justify=between align=end
+      text "清水模、斜射日光与沉默的墙面" size=18 serif weight=light tracking=1.2 color=#c7d3cc
+      text "京都 · 东京" size=14 weight=light tracking=2 color=#9fb3a8

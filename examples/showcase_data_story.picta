@@ -1,0 +1,36 @@
+# Example 3: Single-story editorial data journalism graphic (1200x720, FT/NYT print feel, zero slide eyebrows / zero KPI boxes)
+canvas 1200x720 #f7f4ed
+
+  col @center w=1040 gap=24
+    # Direct journalistic headline & standfirst (zero colored dashes, zero ALL-CAPS tags)
+    col w=100% gap=10
+      text "浅烘耶加雪菲的十二分钟温升曲线" size=44 serif weight=regular tracking=1 color=#1c1917
+      text "豆温在入豆后 1 分 40 秒触及回温点（88°C），随后以近线性爬升至一爆（196°C），发展期控制在 14%。" size=17 weight=light line-height=1.5 color=#57534e
+
+    # Single dominant visual: large-scale curve taking center stage
+    col w=100% gap=10
+      row w=100% justify=between align=end
+        text "豆温 (°C)" size=13 weight=regular color=#57534e
+        text "出豆 205°C · 11′45″" size=15 serif weight=regular color=#9a3412
+
+      rect w=100% h=1 bg=#1c191718
+      sparkline 175,112,88,104,126,148,167,183,196,201,205 w=1040 h=280 color=#9a3412 fill=#9a341222 stroke=3.2 smooth dots
+      rect w=100% h=1 bg=#1c191733
+
+      # Clean timeline ticks directly under the x-axis
+      row w=100% justify=between align=center
+        text "0:00 入豆" size=13 color=#57534e
+        text "1:40 回温 88°C" size=13 color=#57534e
+        text "5:00 脱水结束" size=13 color=#57534e
+        text "9:20 一爆 196°C" size=13 color=#9a3412 weight=medium
+        text "11:45 出豆" size=13 color=#1c1917 weight=medium
+
+    # Quiet single-line stage breakdown bar + source footer
+    col w=100% gap=10
+      row w=100% gap=6 align=center
+        bar 1.0 w=43% h=6 color=#d6cfc2 track=#d6cfc2 r=0
+        bar 1.0 w=42% h=6 color=#a89f91 track=#a89f91 r=0
+        bar 1.0 grow h=6 color=#9a3412 track=#9a3412 r=0
+      row w=100% justify=between align=center
+        text "脱水期 43%  ·  梅纳反应 43%  ·  发展期 14%" size=13 weight=light color=#57534e
+        text "数据：直火 1kg 烘焙机实测样本" size=12 weight=light color=#57534e

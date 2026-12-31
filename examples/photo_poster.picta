@@ -1,0 +1,9 @@
+# Photo-backdrop poster showcasing img pipe filters (blur + dim + round) and @fill clip
+canvas 1200x630 #0f172a
+  img "feature_grid.png" fit=cover | blur(12) | dim(0.55) | tint(#0f172a, 0.25)
+  col @center w=960 pad=40 gap=20 align=center bg=#0f172acc r=24 border=#38bdf866:2
+    rect bg=#38bdf8 r=999 pad=6,18
+      text "LAUNCH POSTER" size=18 color=#0f172a bold
+    text "让 AI 真正看懂自己画的图" size=58 color=#ffffff bold align=center
+    text "缩进管道 DSL · 零外部依赖 · 像素级 WCAG 与越界体检" size=24 color=#e2e8f0 align=center
+  img "demo.png" @bottom-right margin=28 w=160 h=84 fit=cover | round(12) | opacity(0.95)

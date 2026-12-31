@@ -1,0 +1,616 @@
+use std::collections::HashMap;
+
+use serde::Serialize;
+use tiny_skia::Pixmap;
+
+use crate::dsl::{Color, Fit, FontWeight, NodeKind};
+use crate::font::{FontCtx, TextStyle};
+use crate::layout::{RectF, ResolvedNode};
+use crate::render::{contrast_ratio, relative_luminance, TextSample};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Diagnostic {
+    pub node: String,
+    pub rule: &'static str,
+    pub severity: &'static str,
+    pub detail: String,
+    pub fix: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeBox {
+    pub id: String,
+    pub kind: &'static str,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Report {
+    pub status: &'static str,
+    pub size: [u32; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub debug: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nodes: Option<Vec<NodeBox>>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn inspect(
+    pixmap: &Pixmap,
+    nodes: &[ResolvedNode],
+    text_samples: &[TextSample],
+    font_ctx: &mut FontCtx,
+    output: Option<String>,
+    debug: Option<String>,
+    include_nodes: bool,
+    strict: bool,
+) -> Report {
+    let cw = pixmap.width() as f32;
+    let ch = pixmap.height() as f32;
+    let canvas_rect = RectF { x: 0.0, y: 0.0, w: cw, h: ch };
+    let aesthetic_sev = if strict { "warning" } else { "hint" };
+    let mut flat = Vec::new();
+    flatten_nodes(nodes, &mut flat);
+
+    let mut diags = Vec::new();
+
+    // 1. Clipping, 5. Missing glyph, and per-node aesthetic checks (upscale_blur, orphan_line, tight_edge)
+    let min_edge_margin = (cw.min(ch) * 0.025).clamp(12.0, 24.0);
+    let mut fg_texts: Vec<(f32, FontWeight)> = Vec::new();
+
+    for n in &flat {
+        if !n.missing_glyphs.is_empty() {
+            let sample: String = n.missing_glyphs.iter().take(6).collect();
+            diags.push(Diagnostic {
+                node: n.id.clone(),
+                rule: "missing_glyph",
+                severity: "error",
+                detail: format!("{} glyph(s) unresolved: '{}'", n.missing_glyphs.len(), sample),
+                fix: "Set font=\"path/to/font.ttf\" or an installed family covering these characters.".into(),
+            });
+        }
+
+        // Aesthetic: upscale_blur (check both background and foreground images).
+        if let (NodeKind::Img { fit, .. }, Some((nw, nh))) = (&n.node.kind, n.natural_img_size) {
+            if nw > 0 && nh > 0 {
+                let sx = n.rect.w / nw as f32;
+                let sy = n.rect.h / nh as f32;
+                let scale = match fit {
+                    Fit::Cover | Fit::Fill => sx.max(sy),
+                    Fit::Contain => sx.min(sy),
+                };
+                if scale > 1.5 {
+                    diags.push(Diagnostic {
+                        node: n.id.clone(),
+                        rule: "upscale_blur",
+                        severity: aesthetic_sev,
+                        detail: format!(
+                            "Upscaled {:.2}x ({}x{} -> {:.0}x{:.0})",
+                            scale, nw, nh, n.rect.w, n.rect.h
+                        ),
+                        fix: format!(
+                            "Limit display size to <={:.0}x{:.0} or supply a >={:.0}x{:.0} source image.",
+                            nw as f32 * 1.5,
+                            nh as f32 * 1.5,
+                            n.rect.w.ceil(),
+                            n.rect.h.ceil()
+                        ),
+                    });
+                }
+            }
+        }
+
+        if n.is_background {
+            continue;
+        }
+
+        let r = n.rect;
+        let mut overflow = Vec::new();
+        if r.x < -1.0 {
+            overflow.push(format!("left {:.0}px", -r.x));
+        }
+        if r.y < -1.0 {
+            overflow.push(format!("top {:.0}px", -r.y));
+        }
+        if r.right() > cw + 1.0 {
+            overflow.push(format!("right {:.0}px", r.right() - cw));
+        }
+        if r.bottom() > ch + 1.0 {
+            overflow.push(format!("bottom {:.0}px", r.bottom() - ch));
+        }
+        let mut clipped = false;
+        if !overflow.is_empty() {
+            clipped = true;
+            let fix = suggest_clipping_fix(n, canvas_rect, font_ctx)
+                .unwrap_or_else(|| "Reduce size/font-size, add max-w, or increase margin.".into());
+            diags.push(Diagnostic {
+                node: n.id.clone(),
+                rule: "clipping",
+                severity: "warning",
+                detail: format!("Out of canvas bounds ({})", overflow.join(", ")),
+                fix,
+            });
+        } else if let Some(pb) = n.parent_bounds {
+            let mut po = Vec::new();
+            if r.x < pb.x - 1.0 {
+                po.push(format!("left {:.0}px", pb.x - r.x));
+            }
+            if r.y < pb.y - 1.0 {
+                po.push(format!("top {:.0}px", pb.y - r.y));
+            }
+            if r.right() > pb.right() + 1.0 {
+                po.push(format!("right {:.0}px", r.right() - pb.right()));
+            }
+            if r.bottom() > pb.bottom() + 1.0 {
+                po.push(format!("bottom {:.0}px", r.bottom() - pb.bottom()));
+            }
+            if !po.is_empty() {
+                clipped = true;
+                let fix = suggest_clipping_fix(n, pb, font_ctx)
+                    .unwrap_or_else(|| "Widen parent container, reduce child size, or allow wrapping.".into());
+                diags.push(Diagnostic {
+                    node: n.id.clone(),
+                    rule: "clipping",
+                    severity: "warning",
+                    detail: format!("Overflows parent container ({})", po.join(", ")),
+                    fix,
+                });
+            }
+        }
+
+        if let NodeKind::Text { size, balance, weight, .. } = &n.node.kind {
+            fg_texts.push((*size, *weight));
+
+            // Aesthetic: orphan_line
+            if !balance && *size >= 24.0 {
+                if let Some(m) = &n.text_metrics {
+                    if m.line_count >= 2 && m.max_line_w > 1.0 {
+                        let ratio = m.last_line_w / m.max_line_w;
+                        let trimmed = m.last_line_text.trim();
+                        let non_ws = trimmed.chars().filter(|c| !c.is_whitespace()).count();
+                        let has_cjk = trimmed
+                            .chars()
+                            .any(|c| ('\u{2E80}'..='\u{9FFF}').contains(&c) || ('\u{F900}'..='\u{FAFF}').contains(&c));
+                        let short_latin = !trimmed.contains(char::is_whitespace) && non_ws <= 4;
+                        if ratio < 0.28 && ((has_cjk && non_ws <= 2) || (!has_cjk && short_latin)) {
+                            diags.push(Diagnostic {
+                                node: n.id.clone(),
+                                rule: "orphan_line",
+                                severity: aesthetic_sev,
+                                detail: format!(
+                                    "Last line '{}' is only {:.0}% of max line width",
+                                    trimmed,
+                                    ratio * 100.0
+                                ),
+                                fix: "Add 'balance' to this text node to even out line lengths.".into(),
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Aesthetic: tight_edge (foreground text uncomfortably close to canvas edge)
+            if !clipped && r.x >= 0.0 && r.y >= 0.0 && r.right() <= cw && r.bottom() <= ch {
+                let edges = [
+                    (r.x, "left"),
+                    (r.y, "top"),
+                    (cw - r.right(), "right"),
+                    (ch - r.bottom(), "bottom"),
+                ];
+                if let Some(&(dist, edge)) = edges.iter().min_by(|a, b| a.0.total_cmp(&b.0)) {
+                    if dist < min_edge_margin {
+                        let delta = (min_edge_margin - dist).ceil().max(1.0);
+                        diags.push(Diagnostic {
+                            node: n.id.clone(),
+                            rule: "tight_edge",
+                            severity: aesthetic_sev,
+                            detail: format!(
+                                "Text is only {:.0}px from {edge} canvas edge (< {:.0}px)",
+                                dist, min_edge_margin
+                            ),
+                            fix: format!(
+                                "Increase margin/pad by +{:.0}px (to >={:.0}px from {edge} edge).",
+                                delta,
+                                min_edge_margin.ceil()
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Aesthetic: flat_hierarchy
+    if fg_texts.len() >= 2 {
+        let min_sz = fg_texts.iter().map(|(s, _)| *s).fold(f32::INFINITY, f32::min);
+        let max_sz = fg_texts.iter().map(|(s, _)| *s).fold(0.0f32, f32::max);
+        let first_w = fg_texts[0].1;
+        let all_same_weight = fg_texts.iter().all(|(_, w)| *w == first_w);
+        if min_sz > 0.0 && (max_sz / min_sz) < 1.25 && all_same_weight {
+            let suggested = (min_sz * 1.5).round();
+            diags.push(Diagnostic {
+                node: "canvas".into(),
+                rule: "flat_hierarchy",
+                severity: aesthetic_sev,
+                detail: format!(
+                    "All {} text nodes have similar size ({:.0}..{:.0}px) and identical weight",
+                    fg_texts.len(),
+                    min_sz,
+                    max_sz
+                ),
+                fix: format!(
+                    "Differentiate headline vs body (e.g. headline size>={:.0} or add 'bold').",
+                    suggested
+                ),
+            });
+        }
+    }
+
+    // Anti-AI-slop aesthetic checks: box_in_box, pill_overload, low_whitespace
+    check_anti_slop(nodes, cw, ch, aesthetic_sev, &mut diags);
+
+    // 2. Sibling foreground overlap
+    // ponytail: O(n^2) within each sibling group; switch to sweep-line if a container has >100 siblings.
+    let mut by_group: HashMap<usize, Vec<&ResolvedNode>> = HashMap::new();
+    for n in &flat {
+        if !n.is_background && n.rect.w > 1.0 && n.rect.h > 1.0 {
+            by_group.entry(n.sibling_group).or_default().push(n);
+        }
+    }
+    let mut group_keys: Vec<usize> = by_group.keys().copied().collect();
+    group_keys.sort_unstable();
+    for gk in group_keys {
+        let siblings = &by_group[&gk];
+        for i in 0..siblings.len() {
+            for j in (i + 1)..siblings.len() {
+                let a = siblings[i];
+                let b = siblings[j];
+                let area = a.rect.intersect_area(&b.rect);
+                if area > 4.0 {
+                    let sep_x = (a.rect.right() - b.rect.x).min(b.rect.right() - a.rect.x).max(0.0).ceil();
+                    let sep_y = (a.rect.bottom() - b.rect.y).min(b.rect.bottom() - a.rect.y).max(0.0).ceil();
+                    diags.push(Diagnostic {
+                        node: b.id.clone(),
+                        rule: "overlap",
+                        severity: "warning",
+                        detail: format!("Overlaps sibling '{}' by {:.0}px²", a.id, area),
+                        fix: format!(
+                            "Shift '{}' by +{:.0}px vertically or +{:.0}px horizontally, use @auto, or wrap in col/row with gap.",
+                            b.id, sep_y, sep_x
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. WCAG 2.1 text contrast against sampled rendered backdrop
+    for ts in text_samples {
+        let fg_lum = relative_luminance(ts.color.r, ts.color.g, ts.color.b);
+        let bg_lum = ts.backdrop_luminance;
+        let ratio = contrast_ratio(fg_lum, bg_lum);
+        let is_large = ts.size >= 24.0 || (ts.bold && ts.size >= 18.67);
+        let min_ratio = if is_large { 3.0 } else { 4.5 };
+        if ratio < min_ratio {
+            let fix = suggest_contrast_fix(fg_lum, bg_lum, min_ratio);
+            diags.push(Diagnostic {
+                node: ts.node_id.clone(),
+                rule: "text_contrast",
+                severity: "warning",
+                detail: format!("Contrast {:.2}:1 < {:.1}:1", ratio, min_ratio),
+                fix,
+            });
+        }
+    }
+
+    // 4. Blank / solid-color / all-transparent check
+    check_blank_or_alpha(pixmap, &mut diags);
+
+    let status = if diags.iter().any(|d| d.severity == "error") {
+        "error"
+    } else if diags.iter().any(|d| d.severity == "warning") {
+        "warning"
+    } else {
+        "ok"
+    };
+
+    let node_boxes = if include_nodes {
+        Some(
+            flat.iter()
+                .map(|n| NodeBox {
+                    id: n.id.clone(),
+                    kind: n.kind_name,
+                    x: n.rect.x.round() as i32,
+                    y: n.rect.y.round() as i32,
+                    w: n.rect.w.round() as i32,
+                    h: n.rect.h.round() as i32,
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    Report {
+        status,
+        size: [pixmap.width(), pixmap.height()],
+        output,
+        debug,
+        nodes: node_boxes,
+        diagnostics: diags,
+    }
+}
+
+fn suggest_clipping_fix(n: &ResolvedNode, bounds: RectF, font_ctx: &mut FontCtx) -> Option<String> {
+    let NodeKind::Text {
+        content,
+        size,
+        line_height,
+        weight,
+        serif,
+        tracking,
+        align,
+        font,
+        accent,
+        balance,
+        vertical,
+        ..
+    } = &n.node.kind
+    else {
+        return None;
+    };
+    if *vertical {
+        return None;
+    }
+    let avail_w = (bounds.right() - n.rect.x.max(bounds.x)).max(20.0);
+    let avail_h = (bounds.bottom() - n.rect.y.max(bounds.y)).max(12.0);
+    let (fitted, _) = font_ctx
+        .fit_size_styled(
+            content,
+            TextStyle {
+                size: *size,
+                line_height: *line_height,
+                weight: *weight,
+                serif: *serif,
+                tracking: *tracking,
+                align: *align,
+                font: font.as_deref(),
+                accent: *accent,
+                balance: *balance,
+                vertical: false,
+            },
+            6.0,
+            Some(avail_w),
+            Some(avail_h),
+        )
+        .ok()?;
+    if fitted < *size - 0.5 {
+        Some(format!("Set size={:.0} (or add 'fit') to stay inside bounds.", fitted))
+    } else {
+        None
+    }
+}
+
+fn suggest_contrast_fix(fg_lum: f32, bg_lum: f32, min_ratio: f32) -> String {
+    let scrim_base = if fg_lum > 0.35 {
+        Color { r: 15, g: 23, b: 42, a: 255 }
+    } else {
+        Color { r: 248, g: 250, b: 252, a: 255 }
+    };
+    let scrim_lum = relative_luminance(scrim_base.r, scrim_base.g, scrim_base.b);
+    let mut scrim_alpha = 0.85f32;
+    for step in 2..=18 {
+        let a = step as f32 * 0.05;
+        let blended = bg_lum * (1.0 - a) + scrim_lum * a;
+        if contrast_ratio(fg_lum, blended) >= min_ratio + 0.2 {
+            scrim_alpha = a;
+            break;
+        }
+    }
+    if fg_lum > 0.35 && bg_lum > 0.02 {
+        let target_bg = ((fg_lum + 0.05) / (min_ratio + 0.2) - 0.05).max(0.0);
+        if target_bg < bg_lum {
+            let dim = (1.0 - (target_bg / bg_lum).powf(1.0 / 2.2)).clamp(0.15, 0.90);
+            return format!(
+                "Add | scrim({scrim_alpha:.2}) on this text, | dim({dim:.2}) on backdrop, or use color=auto."
+            );
+        }
+    }
+    format!("Add | scrim({scrim_alpha:.2}) on this text, or use color=auto.")
+}
+
+fn flatten_nodes<'a>(nodes: &'a [ResolvedNode], out: &mut Vec<&'a ResolvedNode>) {
+    for n in nodes {
+        out.push(n);
+        flatten_nodes(&n.children, out);
+    }
+}
+
+fn is_framed_box(n: &ResolvedNode) -> bool {
+    if n.is_background || n.rect.w <= 4.0 || n.rect.h <= 4.0 {
+        return false;
+    }
+    match &n.node.kind {
+        NodeKind::Col(bp) | NodeKind::Row(bp) | NodeKind::Rect(bp) => {
+            bp.bg.is_some() || bp.border.is_some()
+        }
+        _ => false,
+    }
+}
+
+fn is_pill_badge(n: &ResolvedNode) -> bool {
+    if !is_framed_box(n) || n.rect.h > 46.0 || n.rect.w <= 8.0 || n.rect.h <= 8.0 {
+        return false;
+    }
+    match &n.node.kind {
+        NodeKind::Col(bp) | NodeKind::Row(bp) | NodeKind::Rect(bp) => {
+            bp.radius >= 99.0 || bp.radius >= n.rect.w.min(n.rect.h) * 0.45
+        }
+        _ => false,
+    }
+}
+
+fn count_inner_framed(nodes: &[ResolvedNode]) -> usize {
+    let mut c = 0;
+    for n in nodes {
+        if is_framed_box(n) {
+            c += 1;
+        }
+        c += count_inner_framed(&n.children);
+    }
+    c
+}
+
+fn check_anti_slop(
+    nodes: &[ResolvedNode],
+    cw: f32,
+    ch: f32,
+    sev: &'static str,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let mut pill_count = 0usize;
+    let mut box_in_box_nodes: Vec<(String, usize)> = Vec::new();
+    let mut occ = [false; 64 * 64];
+
+    fn walk(
+        nodes: &[ResolvedNode],
+        framed_depth: usize,
+        cw: f32,
+        ch: f32,
+        pill_count: &mut usize,
+        box_in_box_nodes: &mut Vec<(String, usize)>,
+        occ: &mut [bool; 64 * 64],
+    ) {
+        for n in nodes {
+            if n.is_background {
+                continue;
+            }
+            let framed = is_framed_box(n);
+            let next_depth = framed_depth + usize::from(framed);
+            if framed {
+                let inner_boxes = count_inner_framed(&n.children);
+                if (framed_depth == 0 && inner_boxes >= 2) || next_depth >= 3 {
+                    box_in_box_nodes.push((n.id.clone(), inner_boxes.max(next_depth)));
+                }
+            }
+            if is_pill_badge(n) {
+                *pill_count += 1;
+            }
+
+            // Mark occupancy for foreground leaves and framed cards (skip full-canvas backdrops).
+            let covers_all = n.rect.w >= cw * 0.96 && n.rect.h >= ch * 0.96;
+            let is_fg_mass = !covers_all
+                && (matches!(
+                    n.node.kind,
+                    NodeKind::Text { .. }
+                        | NodeKind::Img { .. }
+                        | NodeKind::Icon { .. }
+                        | NodeKind::Sparkline { .. }
+                        | NodeKind::Bar { .. }
+                ) || framed);
+            if is_fg_mass && cw > 0.0 && ch > 0.0 {
+                let x0 = ((n.rect.x / cw).clamp(0.0, 1.0) * 64.0).floor() as usize;
+                let y0 = ((n.rect.y / ch).clamp(0.0, 1.0) * 64.0).floor() as usize;
+                let x1 = ((n.rect.right() / cw).clamp(0.0, 1.0) * 64.0).ceil().min(64.0) as usize;
+                let y1 = ((n.rect.bottom() / ch).clamp(0.0, 1.0) * 64.0).ceil().min(64.0) as usize;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        occ[y * 64 + x] = true;
+                    }
+                }
+            }
+            walk(&n.children, next_depth, cw, ch, pill_count, box_in_box_nodes, occ);
+        }
+    }
+
+    walk(nodes, 0, cw, ch, &mut pill_count, &mut box_in_box_nodes, &mut occ);
+
+    if let Some((node_id, count)) = box_in_box_nodes.into_iter().next() {
+        diags.push(Diagnostic {
+            node: node_id,
+            rule: "box_in_box",
+            severity: sev,
+            detail: format!("Nested box-in-box framing ({count} nested/inner framed containers)"),
+            fix: "Remove outer card bg/border or inner badge boxes; use open negative space, hairlines, and typography scale instead.".into(),
+        });
+    }
+
+    if pill_count >= 3 {
+        diags.push(Diagnostic {
+            node: "canvas".into(),
+            rule: "pill_overload",
+            severity: sev,
+            detail: format!("{pill_count} rounded pill badges create template clutter"),
+            fix: "Replace pill badges with plain wide-tracked small text (size=10..12 tracking=2.5) and a 1px hairline.".into(),
+        });
+    }
+
+    let filled = occ.iter().filter(|&&b| b).count();
+    let coverage = filled as f32 / (64.0 * 64.0);
+    if coverage > 0.68 {
+        diags.push(Diagnostic {
+            node: "canvas".into(),
+            rule: "low_whitespace",
+            severity: sev,
+            detail: format!(
+                "Foreground elements cover {:.0}% of canvas (> 68%), leaving little breathing room",
+                coverage * 100.0
+            ),
+            fix: "Remove unnecessary card backgrounds or widen canvas margins to preserve >=32% open negative space.".into(),
+        });
+    }
+}
+
+fn check_blank_or_alpha(pm: &Pixmap, diags: &mut Vec<Diagnostic>) {
+    let pixels = pm.pixels();
+    if pixels.is_empty() {
+        return;
+    }
+    let mut transparent = 0usize;
+    let mut min_r = 255u8;
+    let mut max_r = 0u8;
+    let mut min_g = 255u8;
+    let mut max_g = 0u8;
+    let mut min_b = 255u8;
+    let mut max_b = 0u8;
+
+    for p in pixels {
+        if p.alpha() == 0 {
+            transparent += 1;
+        }
+        min_r = min_r.min(p.red());
+        max_r = max_r.max(p.red());
+        min_g = min_g.min(p.green());
+        max_g = max_g.max(p.green());
+        min_b = min_b.min(p.blue());
+        max_b = max_b.max(p.blue());
+    }
+
+    let pct_transparent = transparent as f32 / pixels.len() as f32;
+    if pct_transparent > 0.99 {
+        diags.push(Diagnostic {
+            node: "canvas".into(),
+            rule: "blank_or_alpha",
+            severity: "error",
+            detail: format!("{:.1}% of canvas is fully transparent", pct_transparent * 100.0),
+            fix: "Set a canvas #bg color or verify child nodes have non-zero size and opacity.".into(),
+        });
+    } else if (max_r - min_r) < 2 && (max_g - min_g) < 2 && (max_b - min_b) < 2 {
+        diags.push(Diagnostic {
+            node: "canvas".into(),
+            rule: "blank_or_alpha",
+            severity: "error",
+            detail: "Rendered image is a single solid color (zero visual variance)".into(),
+            fix: "Check that foreground nodes are visible and distinct from the canvas background.".into(),
+        });
+    }
+}
+
+#[allow(dead_code)]
+fn _rect_unused(_: RectF) {}

@@ -1,0 +1,20 @@
+# Showcases AI-native constraint guarantees: color=auto, text fit, and | scrim(auto)
+canvas 1200x630 #f8fafc
+  col @center w=1080 pad=24 gap=24
+    row w=100% justify=between align=center
+      text "AI-Native Constraint Guarantees: One-Turn Legible Output" size=54 max-w=840 fit color=auto bold
+      rect bg=#0f172a r=999 pad=8,18
+        text "1-TURN PASS" size=18 color=auto bold
+
+    row w=100% gap=20
+      col grow bg=#e2e8f0 r=18 pad=28 gap=14
+        text "Light Surface" size=28 color=auto bold
+        text "color=auto 自动检测浅底亮度并切换为深色文字，确保 WCAG ≥ 4.5:1。" size=18 color=auto line-height=1.45
+
+      col grow bg=#0f172a r=18 pad=28 gap=14
+        text "Dark Surface" size=28 color=auto bold
+        text "同一句 color=auto 放到深底卡片里自动切换为纯白文字，零心算配色。" size=18 color=auto line-height=1.45
+
+      col grow bg=#f1f5f9 r=18 pad=28 gap=14 border=#cbd5e1:1
+        text "Forced White + Scrim" size=24 color=#ffffff bold | scrim(auto)
+        text "即使强行把白字叠在亮底上，| scrim(auto) 也会自动补最小暗底衬垫，一轮必过体检。" size=18 color=auto line-height=1.45

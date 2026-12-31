@@ -1,0 +1,1268 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use cosmic_text::Color as CtColor;
+use image::{imageops::FilterType, DynamicImage, ImageBuffer, Rgba, RgbaImage};
+use tiny_skia::{
+    BlendMode, Color as SkColor, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint,
+    Path as SkPath, PathBuilder, Pixmap, PixmapPaint, Point, PremultipliedColorU8, SpreadMode,
+    Stroke, Transform,
+};
+
+use crate::dsl::{
+    Align, Background, BoxProps, Color, Direction, Document, Filter, Fit, Focus, FontWeight,
+    NodeKind, TextColor,
+};
+use crate::font::{FontCtx, TextStyle};
+use crate::layout::{resolve_path, RectF, ResolvedNode};
+use crate::oracle::Diagnostic;
+use crate::probe;
+
+#[derive(Debug, Clone)]
+pub struct TextSample {
+    pub node_id: String,
+    pub color: Color,
+    pub size: f32,
+    pub bold: bool,
+    pub backdrop_luminance: f32,
+}
+
+pub struct RenderOutput {
+    pub pixmap: Pixmap,
+    pub text_samples: Vec<TextSample>,
+}
+
+pub fn render(
+    doc: &Document,
+    nodes: &[ResolvedNode],
+    font_ctx: &mut FontCtx,
+    base_dir: &Path,
+) -> Result<RenderOutput, String> {
+    let mut pixmap = Pixmap::new(doc.width, doc.height)
+        .ok_or_else(|| format!("failed to allocate {}x{} canvas", doc.width, doc.height))?;
+    let canvas_rect = RectF { x: 0.0, y: 0.0, w: doc.width as f32, h: doc.height as f32 };
+    match &doc.background {
+        Background::Solid(c) => pixmap.fill(to_sk_color(*c)),
+        Background::LinearGrad { .. } => {
+            if let Some(path) = rounded_rect_path(0.0, 0.0, canvas_rect.w, canvas_rect.h, 0.0) {
+                fill_background(&mut pixmap, &path, &doc.background, canvas_rect);
+            }
+        }
+    }
+
+    let mut text_samples = Vec::new();
+    for node in nodes {
+        paint_node(&mut pixmap, node, font_ctx, base_dir, &mut text_samples)?;
+    }
+
+    Ok(RenderOutput { pixmap, text_samples })
+}
+
+fn paint_node(
+    target: &mut Pixmap,
+    rnode: &ResolvedNode,
+    font_ctx: &mut FontCtx,
+    base_dir: &Path,
+    text_samples: &mut Vec<TextSample>,
+) -> Result<(), String> {
+    let rect = rnode.rect;
+    if rect.w < 0.5 || rect.h < 0.5 {
+        return Ok(());
+    }
+
+    let box_radius = match &rnode.node.kind {
+        NodeKind::Col(bp) | NodeKind::Row(bp) | NodeKind::Rect(bp) => bp.radius,
+        _ => 0.0,
+    };
+    let round_radius = rnode
+        .node
+        .common
+        .filters
+        .iter()
+        .rev()
+        .find_map(|f| match *f {
+            Filter::Round(r) => Some(r),
+            _ => None,
+        })
+        .unwrap_or(box_radius);
+
+    // Pre-pass filters operating on target backdrop before node content paints: shadow & glass.
+    for f in &rnode.node.common.filters {
+        match *f {
+            Filter::Shadow { dx, dy, blur, color } => {
+                paint_shadow(target, rect, round_radius, dx, dy, blur, color)?;
+            }
+            Filter::Glass(radius) => {
+                paint_glass(target, rect, round_radius, radius)?;
+            }
+            _ => {}
+        }
+    }
+
+    let box_clip = match &rnode.node.kind {
+        NodeKind::Col(bp) | NodeKind::Row(bp) | NodeKind::Rect(bp) if bp.clip => Some(bp.radius),
+        _ => None,
+    };
+    let has_post_filters = rnode
+        .node
+        .common
+        .filters
+        .iter()
+        .any(|f| !matches!(f, Filter::Scrim(_) | Filter::Glass(_) | Filter::Shadow { .. }));
+    let needs_offscreen = has_post_filters || box_clip.is_some();
+    if needs_offscreen {
+        let lw = rect.w.ceil().max(1.0) as u32;
+        let lh = rect.h.ceil().max(1.0) as u32;
+        let mut local = Pixmap::new(lw, lh)
+            .ok_or_else(|| format!("failed allocating offscreen surface for '{}'", rnode.id))?;
+        paint_node_inner(&mut local, rnode, -rect.x, -rect.y, font_ctx, base_dir, text_samples, Some(target))?;
+        if let Some(radius) = box_clip {
+            apply_filter(&mut local, &Filter::Round(radius))?;
+        }
+        for f in &rnode.node.common.filters {
+            apply_filter(&mut local, f)?;
+        }
+        target.draw_pixmap(
+            rect.x.round() as i32,
+            rect.y.round() as i32,
+            local.as_ref(),
+            &PixmapPaint::default(),
+            Transform::identity(),
+            None,
+        );
+    } else {
+        paint_node_inner(target, rnode, 0.0, 0.0, font_ctx, base_dir, text_samples, None)?;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_node_inner(
+    target: &mut Pixmap,
+    rnode: &ResolvedNode,
+    dx: f32,
+    dy: f32,
+    font_ctx: &mut FontCtx,
+    base_dir: &Path,
+    text_samples: &mut Vec<TextSample>,
+    backdrop_ref: Option<&Pixmap>,
+) -> Result<(), String> {
+    let x = rnode.rect.x + dx;
+    let y = rnode.rect.y + dy;
+    let w = rnode.rect.w;
+    let h = rnode.rect.h;
+
+    match &rnode.node.kind {
+        NodeKind::Col(bp) | NodeKind::Row(bp) | NodeKind::Rect(bp) => {
+            draw_box(target, x, y, w, h, bp);
+            for child in &rnode.children {
+                if dx == 0.0 && dy == 0.0 {
+                    paint_node(target, child, font_ctx, base_dir, text_samples)?;
+                } else {
+                    let mut shifted = child.clone();
+                    shift_resolved(&mut shifted, dx, dy);
+                    paint_node(target, &shifted, font_ctx, base_dir, text_samples)?;
+                }
+            }
+        }
+        NodeKind::Img { src, fit, focus } => {
+            let p = resolve_path(base_dir, src);
+            let img = image::open(&p)
+                .map_err(|e| format!("failed to open image '{}': {e}", p.display()))?
+                .to_rgba8();
+            let fitted = fit_image(&img, w.round().max(1.0) as u32, h.round().max(1.0) as u32, *fit, *focus);
+            let img_pm = rgba_to_pixmap(&fitted)?;
+            target.draw_pixmap(
+                x.round() as i32,
+                y.round() as i32,
+                img_pm.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+        }
+        NodeKind::Text {
+            content,
+            size,
+            balance,
+            vertical,
+            color,
+            accent,
+            mark,
+            weight,
+            serif,
+            tracking,
+            align,
+            font,
+            line_height,
+            ..
+        } => {
+            // Sample rendered backdrop behind text (combining local surface over parent canvas if offscreen).
+            let mut backdrop_lum = sample_backdrop_luminance(
+                target,
+                RectF { x, y, w, h },
+                backdrop_ref.map(|bg| (bg, rnode.rect)),
+            );
+            let resolved_color = match *color {
+                TextColor::Fixed(c) => c,
+                TextColor::Auto => pick_auto_text_color(backdrop_lum),
+            };
+
+            // Optional `| scrim(auto)` / `| scrim(0.5)` paints a rounded backdrop pill behind text
+            // when needed to guarantee WCAG legibility over busy/bright photos.
+            if let Some(Filter::Scrim(strength)) = rnode
+                .node
+                .common
+                .filters
+                .iter()
+                .find(|f| matches!(f, Filter::Scrim(_)))
+            {
+                let fg_lum = relative_luminance(resolved_color.r, resolved_color.g, resolved_color.b);
+                let is_large = *size >= 24.0 || (weight.is_bold() && *size >= 18.67);
+                let min_ratio = if is_large { 3.0 } else { 4.5 };
+                let cur_ratio = contrast_ratio(fg_lum, backdrop_lum);
+
+                let scrim_base = if fg_lum > 0.35 {
+                    Color { r: 15, g: 23, b: 42, a: 255 } // dark slate scrim for light text
+                } else {
+                    Color { r: 248, g: 250, b: 252, a: 255 } // light scrim for dark text
+                };
+                let scrim_lum = relative_luminance(scrim_base.r, scrim_base.g, scrim_base.b);
+
+                let chosen_alpha = match *strength {
+                    Some(a) => Some(a),
+                    None if cur_ratio < min_ratio => {
+                        let mut found = 0.88f32;
+                        for cand in [0.25f32, 0.40, 0.55, 0.70, 0.82, 0.90] {
+                            let blended_lum = backdrop_lum * (1.0 - cand) + scrim_lum * cand;
+                            if contrast_ratio(fg_lum, blended_lum) >= min_ratio + 0.2 {
+                                found = cand;
+                                break;
+                            }
+                        }
+                        Some(found)
+                    }
+                    None => None,
+                };
+
+                if let Some(alpha) = chosen_alpha {
+                    let pad_x = 14.0f32;
+                    let pad_y = 8.0f32;
+                    let sx = (x - pad_x).max(0.0);
+                    let sy = (y - pad_y).max(0.0);
+                    let sw = (w + pad_x * 2.0).min(target.width() as f32 - sx);
+                    let sh = (h + pad_y * 2.0).min(target.height() as f32 - sy);
+                    if let Some(path) = rounded_rect_path(sx, sy, sw, sh, 10.0) {
+                        let mut paint = Paint::default();
+                        paint.set_color(to_sk_color(Color {
+                            a: (alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+                            ..scrim_base
+                        }));
+                        paint.anti_alias = true;
+                        target.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                    }
+                    backdrop_lum = sample_backdrop_luminance(
+                        target,
+                        RectF { x, y, w, h },
+                        backdrop_ref.map(|bg| (bg, rnode.rect)),
+                    );
+                }
+            }
+
+            text_samples.push(TextSample {
+                node_id: rnode.id.clone(),
+                color: resolved_color,
+                size: *size,
+                bold: weight.is_bold(),
+                backdrop_luminance: backdrop_lum,
+            });
+
+            let ts = TextStyle {
+                size: *size,
+                line_height: *line_height,
+                weight: *weight,
+                serif: *serif,
+                tracking: *tracking,
+                align: *align,
+                font: font.as_deref(),
+                accent: *accent,
+                balance: *balance,
+                vertical: *vertical,
+            };
+
+            let mark_color = mark.unwrap_or_else(|| {
+                accent
+                    .map(|c| Color { a: 76, ..c })
+                    .unwrap_or(Color { r: 253, g: 224, b: 71, a: 136 })
+            });
+            let ct_col = CtColor::rgba(resolved_color.r, resolved_color.g, resolved_color.b, resolved_color.a);
+
+            if *vertical {
+                let shaped_v = font_ctx.shape_vertical(content, ts, Some(h.max(1.0)))?;
+                for cell in &shaped_v.cells {
+                    if cell.mark {
+                        draw_mark_pill(target, x + cell.x, y + cell.y, cell.col_w, cell.cell_h, mark_color);
+                    }
+                }
+                let tw = target.width() as i32;
+                let th = target.height() as i32;
+                let pixels = target.pixels_mut();
+                for cell in &shaped_v.cells {
+                    if cell.ch.is_whitespace() || cell.ch.is_control() {
+                        continue;
+                    }
+                    let mut buf_s = [0u8; 4];
+                    let s = cell.ch.encode_utf8(&mut buf_s);
+                    let cell_style = TextStyle {
+                        size: *size,
+                        line_height: 1.0,
+                        weight: if cell.bold { FontWeight::Bold } else { *weight },
+                        serif: *serif,
+                        tracking: 0.0,
+                        align: Align::Start,
+                        font: font.as_deref(),
+                        accent: None,
+                        balance: false,
+                        vertical: false,
+                    };
+                    let shaped_ch = font_ctx.shape_styled(s, cell_style, None)?;
+                    let cell_col = cell
+                        .accent
+                        .map(|c| CtColor::rgba(c.r, c.g, c.b, c.a))
+                        .unwrap_or(ct_col);
+                    for run in shaped_ch.buffer.layout_runs() {
+                        let gx_center = ((cell.col_w - run.line_w) * 0.5).max(0.0);
+                        let ox = (x + cell.x + gx_center).round() as i32;
+                        let oy = (y + cell.y).round() as i32;
+                        for g in run.glyphs.iter() {
+                            let phys = g.physical((0.0, 0.0), 1.0);
+                            font_ctx.swash_cache.with_pixels(
+                                &mut font_ctx.font_system,
+                                phys.cache_key,
+                                cell_col,
+                                |px, py, c| {
+                                    blend_glyph_pixel(
+                                        pixels,
+                                        tw,
+                                        th,
+                                        ox + phys.x + px,
+                                        oy + run.line_y as i32 + phys.y + py,
+                                        c,
+                                    );
+                                },
+                            );
+                        }
+                    }
+                }
+                return Ok(());
+            }
+
+            let shaped = font_ctx.shape_styled(content, ts, Some(w.max(1.0)))?;
+
+            // Paint rounded highlight pills behind `==...==` spans (tagged metadata == 1).
+            for run in shaped.buffer.layout_runs() {
+                let extra_total = shaped.tracking * run.glyphs.len().saturating_sub(1) as f32;
+                let align_dx = match shaped.align {
+                    Align::Start => 0.0,
+                    Align::Center => -extra_total * 0.5,
+                    Align::End => -extra_total,
+                };
+                let mut span_start: Option<(f32, f32)> = None;
+                for (gi, g) in run.glyphs.iter().enumerate() {
+                    let gx0 = g.x + gi as f32 * shaped.tracking + align_dx;
+                    let gx1 = gx0 + g.w;
+                    if g.metadata == 1 {
+                        span_start = Some(match span_start {
+                            Some((s, e)) => (s.min(gx0), e.max(gx1)),
+                            None => (gx0, gx1),
+                        });
+                    } else if let Some((s, e)) = span_start.take() {
+                        draw_mark_pill(target, x + s, y + run.line_top, e - s, run.line_height, mark_color);
+                    }
+                }
+                if let Some((s, e)) = span_start {
+                    draw_mark_pill(target, x + s, y + run.line_top, e - s, run.line_height, mark_color);
+                }
+            }
+
+            let ox = x.round() as i32;
+            let oy = y.round() as i32;
+            let tw = target.width() as i32;
+            let th = target.height() as i32;
+            let pixels = target.pixels_mut();
+
+            for run in shaped.buffer.layout_runs() {
+                let extra_total = shaped.tracking * run.glyphs.len().saturating_sub(1) as f32;
+                let align_dx = match shaped.align {
+                    Align::Start => 0.0,
+                    Align::Center => -extra_total * 0.5,
+                    Align::End => -extra_total,
+                };
+                for (gi, g) in run.glyphs.iter().enumerate() {
+                    let phys = g.physical((gi as f32 * shaped.tracking + align_dx, 0.0), 1.0);
+                    let glyph_color = g.color_opt.unwrap_or(ct_col);
+                    font_ctx.swash_cache.with_pixels(
+                        &mut font_ctx.font_system,
+                        phys.cache_key,
+                        glyph_color,
+                        |px, py, c| {
+                            blend_glyph_pixel(
+                                pixels,
+                                tw,
+                                th,
+                                ox + phys.x + px,
+                                oy + run.line_y as i32 + phys.y + py,
+                                c,
+                            );
+                        },
+                    );
+                }
+            }
+        }
+        NodeKind::Icon { path, color, stroke, fill, .. } => {
+            let resolved_color = match *color {
+                TextColor::Fixed(c) => c,
+                TextColor::Auto => {
+                    let lum = sample_backdrop_luminance(
+                        target,
+                        RectF { x, y, w, h },
+                        backdrop_ref.map(|bg| (bg, rnode.rect)),
+                    );
+                    pick_auto_text_color(lum)
+                }
+            };
+            let sk_path = crate::icon::parse_svg_path(path, x, y, w, h)
+                .map_err(|e| format!("icon '{}': {e}", rnode.id))?;
+            let mut paint = Paint::default();
+            paint.set_color(to_sk_color(resolved_color));
+            paint.anti_alias = true;
+            if *fill {
+                target.fill_path(&sk_path, &paint, FillRule::Winding, Transform::identity(), None);
+            } else {
+                let st = Stroke {
+                    width: (*stroke * (w.min(h) / 24.0)).max(0.75),
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Default::default()
+                };
+                target.stroke_path(&sk_path, &paint, &st, Transform::identity(), None);
+            }
+        }
+        NodeKind::Sparkline { values, color, fill, stroke, dots, smooth } => {
+            draw_sparkline(target, RectF { x, y, w, h }, values, *color, *fill, *stroke, *dots, *smooth);
+        }
+        NodeKind::Bar { value, color, track, radius } => {
+            if let Some(tpath) = rounded_rect_path(x, y, w, h, *radius) {
+                let mut paint = Paint::default();
+                paint.set_color(to_sk_color(*track));
+                paint.anti_alias = true;
+                target.fill_path(&tpath, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+            let fw = (w * value.clamp(0.0, 1.0)).max(0.0);
+            if fw >= 0.5 {
+                if let Some(fpath) = rounded_rect_path(x, y, fw, h, *radius) {
+                    fill_background(target, &fpath, color, RectF { x, y, w: fw, h });
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_sparkline(
+    target: &mut Pixmap,
+    rect: RectF,
+    values: &[f32],
+    color: Color,
+    fill: Option<Color>,
+    stroke_w: f32,
+    dots: bool,
+    smooth: bool,
+) {
+    if values.len() < 2 || rect.w < 4.0 || rect.h < 4.0 {
+        return;
+    }
+    let pad = stroke_w.max(4.0);
+    let inner_w = (rect.w - pad * 2.0).max(1.0);
+    let inner_h = (rect.h - pad * 2.0).max(1.0);
+    let min_v = values.iter().copied().fold(f32::INFINITY, f32::min);
+    let max_v = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let span = max_v - min_v;
+    let denom = (values.len() - 1) as f32;
+
+    let pts: Vec<(f32, f32)> = values
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            let px = rect.x + pad + (i as f32 / denom) * inner_w;
+            let norm = if span.abs() < 1e-6 { 0.5 } else { (v - min_v) / span };
+            let py = rect.y + pad + (1.0 - norm) * inner_h;
+            (px, py)
+        })
+        .collect();
+
+    let build_curve = |pb: &mut PathBuilder| {
+        pb.move_to(pts[0].0, pts[0].1);
+        if smooth && pts.len() >= 3 {
+            // Centripetal-style Catmull-Rom cubic spline so the curve passes through every data dot.
+            let n = pts.len();
+            for i in 0..(n - 1) {
+                let p0 = if i == 0 { pts[0] } else { pts[i - 1] };
+                let p1 = pts[i];
+                let p2 = pts[i + 1];
+                let p3 = if i + 2 < n { pts[i + 2] } else { pts[n - 1] };
+                let c1x = p1.0 + (p2.0 - p0.0) / 6.0;
+                let c1y = (p1.1 + (p2.1 - p0.1) / 6.0).clamp(rect.y + pad, rect.y + rect.h - pad);
+                let c2x = p2.0 - (p3.0 - p1.0) / 6.0;
+                let c2y = (p2.1 - (p3.1 - p1.1) / 6.0).clamp(rect.y + pad, rect.y + rect.h - pad);
+                pb.cubic_to(c1x, c1y, c2x, c2y, p2.0, p2.1);
+            }
+        } else {
+            for &(px, py) in &pts[1..] {
+                pb.line_to(px, py);
+            }
+        }
+    };
+
+    // Optional soft vertical gradient area fill underneath the curve.
+    if let Some(fc) = fill {
+        let mut apb = PathBuilder::new();
+        build_curve(&mut apb);
+        let base_y = rect.y + rect.h - pad;
+        apb.line_to(pts.last().unwrap().0, base_y);
+        apb.line_to(pts[0].0, base_y);
+        apb.close();
+        if let Some(apath) = apb.finish() {
+            let mut paint = Paint::default();
+            paint.anti_alias = true;
+            let stops = vec![
+                GradientStop::new(0.0, to_sk_color(fc)),
+                GradientStop::new(1.0, to_sk_color(Color { a: 0, ..fc })),
+            ];
+            if let Some(shader) = LinearGradient::new(
+                Point::from_xy(rect.x, rect.y + pad),
+                Point::from_xy(rect.x, base_y),
+                stops,
+                SpreadMode::Pad,
+                Transform::identity(),
+            ) {
+                paint.shader = shader;
+            } else {
+                paint.set_color(to_sk_color(fc));
+            }
+            target.fill_path(&apath, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+    }
+
+    let mut lpb = PathBuilder::new();
+    build_curve(&mut lpb);
+    if let Some(lpath) = lpb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(to_sk_color(color));
+        paint.anti_alias = true;
+        let st = Stroke {
+            width: stroke_w,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Default::default()
+        };
+        target.stroke_path(&lpath, &paint, &st, Transform::identity(), None);
+    }
+
+    if dots {
+        let mut paint = Paint::default();
+        paint.set_color(to_sk_color(color));
+        paint.anti_alias = true;
+        if pts.len() <= 14 {
+            for &(px, py) in &pts[..pts.len() - 1] {
+                let r = (stroke_w * 0.95).max(2.0);
+                if let Some(dp) = rounded_rect_path(px - r, py - r, r * 2.0, r * 2.0, r) {
+                    target.fill_path(&dp, &paint, FillRule::Winding, Transform::identity(), None);
+                }
+            }
+        }
+        let &(lx, ly) = pts.last().unwrap();
+        let er = (stroke_w * 1.5).max(3.5);
+        if let Some(ep) = rounded_rect_path(lx - er, ly - er, er * 2.0, er * 2.0, er) {
+            target.fill_path(&ep, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+    }
+}
+
+fn blend_glyph_pixel(
+    pixels: &mut [PremultipliedColorU8],
+    tw: i32,
+    th: i32,
+    tx: i32,
+    ty: i32,
+    c: CtColor,
+) {
+    let a = c.a();
+    if a == 0 || tx < 0 || tx >= tw || ty < 0 || ty >= th {
+        return;
+    }
+    let src_a = a as f32 / 255.0;
+    let sr = c.r() as f32 * src_a;
+    let sg = c.g() as f32 * src_a;
+    let sb = c.b() as f32 * src_a;
+    let inv_a = 1.0 - src_a;
+    let idx = (ty * tw + tx) as usize;
+    let dst = pixels[idx];
+    let out_r = (sr + dst.red() as f32 * inv_a).round().clamp(0.0, 255.0) as u8;
+    let out_g = (sg + dst.green() as f32 * inv_a).round().clamp(0.0, 255.0) as u8;
+    let out_b = (sb + dst.blue() as f32 * inv_a).round().clamp(0.0, 255.0) as u8;
+    let out_a = (a as f32 + dst.alpha() as f32 * inv_a).round().clamp(0.0, 255.0) as u8;
+    if let Some(pm) = PremultipliedColorU8::from_rgba(
+        out_r.min(out_a),
+        out_g.min(out_a),
+        out_b.min(out_a),
+        out_a,
+    ) {
+        pixels[idx] = pm;
+    }
+}
+
+fn shift_resolved(r: &mut ResolvedNode, dx: f32, dy: f32) {
+    r.rect.x += dx;
+    r.rect.y += dy;
+    for c in &mut r.children {
+        shift_resolved(c, dx, dy);
+    }
+}
+
+fn draw_mark_pill(target: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, color: Color) {
+    if w < 1.0 || h < 1.0 {
+        return;
+    }
+    let pad_x = 6.0;
+    let inset_y = (h * 0.03).clamp(0.0, 2.0);
+    if let Some(path) = rounded_rect_path(
+        x - pad_x,
+        y + inset_y,
+        w + pad_x * 2.0,
+        (h - inset_y * 2.0).max(4.0),
+        6.0,
+    ) {
+        let mut paint = Paint::default();
+        paint.set_color(to_sk_color(color));
+        paint.anti_alias = true;
+        target.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+fn fill_background(target: &mut Pixmap, path: &SkPath, bg: &Background, rect: RectF) {
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    match bg {
+        Background::Solid(c) => paint.set_color(to_sk_color(*c)),
+        Background::LinearGrad { colors, angle_deg } => {
+            let rad = angle_deg.to_radians();
+            // CSS linear-gradient convention: 0deg = up, 90deg = right, 135deg = bottom-right.
+            let dx = rad.sin();
+            let dy = -rad.cos();
+            let half = (rect.w * dx.abs() + rect.h * dy.abs()) * 0.5;
+            let cx = rect.x + rect.w * 0.5;
+            let cy = rect.y + rect.h * 0.5;
+            let p0 = Point::from_xy(cx - dx * half, cy - dy * half);
+            let p1 = Point::from_xy(cx + dx * half, cy + dy * half);
+            let denom = (colors.len().saturating_sub(1)).max(1) as f32;
+            let stops: Vec<GradientStop> = colors
+                .iter()
+                .enumerate()
+                .map(|(i, c)| GradientStop::new(i as f32 / denom, to_sk_color(*c)))
+                .collect();
+            if let Some(shader) = LinearGradient::new(p0, p1, stops, SpreadMode::Pad, Transform::identity()) {
+                paint.shader = shader;
+            } else if let Some(first) = colors.first() {
+                paint.set_color(to_sk_color(*first));
+            }
+        }
+    }
+    target.fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
+}
+
+fn paint_shadow(
+    target: &mut Pixmap,
+    rect: RectF,
+    radius: f32,
+    dx: f32,
+    dy: f32,
+    blur: f32,
+    color: Color,
+) -> Result<(), String> {
+    let pad = (blur * 2.5).ceil().max(2.0);
+    let sw = (rect.w.ceil() + pad * 2.0).max(1.0) as u32;
+    let sh = (rect.h.ceil() + pad * 2.0).max(1.0) as u32;
+    let mut spm = Pixmap::new(sw, sh).ok_or("failed allocating shadow surface")?;
+    if let Some(path) = rounded_rect_path(pad, pad, rect.w, rect.h, radius) {
+        let mut paint = Paint::default();
+        paint.set_color(to_sk_color(color));
+        paint.anti_alias = true;
+        spm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+    if blur > 0.1 {
+        let rgba = pixmap_to_rgba(&spm);
+        let blurred = image::imageops::blur(&rgba, blur);
+        spm = rgba_to_pixmap(&blurred)?;
+    }
+    target.draw_pixmap(
+        (rect.x + dx - pad).round() as i32,
+        (rect.y + dy - pad).round() as i32,
+        spm.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+    Ok(())
+}
+
+fn paint_glass(target: &mut Pixmap, rect: RectF, radius: f32, blur_radius: f32) -> Result<(), String> {
+    let tw = target.width() as i32;
+    let th = target.height() as i32;
+    let rx = rect.x.round() as i32;
+    let ry = rect.y.round() as i32;
+    let rw = rect.w.ceil().max(1.0) as i32;
+    let rh = rect.h.ceil().max(1.0) as i32;
+
+    let pad = (blur_radius.ceil() as i32).clamp(0, 32);
+    let cx0 = (rx - pad).clamp(0, tw);
+    let cy0 = (ry - pad).clamp(0, th);
+    let cx1 = (rx + rw + pad).clamp(0, tw);
+    let cy1 = (ry + rh + pad).clamp(0, th);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return Ok(());
+    }
+
+    let cw = (cx1 - cx0) as u32;
+    let ch = (cy1 - cy0) as u32;
+    let pixels = target.pixels();
+    let mut crop = RgbaImage::new(cw, ch);
+    for y in 0..ch {
+        for x in 0..cw {
+            let p = pixels[((cy0 + y as i32) * tw + (cx0 + x as i32)) as usize];
+            let a = p.alpha();
+            let (r, g, b) = if a == 0 {
+                (0, 0, 0)
+            } else if a == 255 {
+                (p.red(), p.green(), p.blue())
+            } else {
+                let af = a as f32 / 255.0;
+                (
+                    (p.red() as f32 / af).round().clamp(0.0, 255.0) as u8,
+                    (p.green() as f32 / af).round().clamp(0.0, 255.0) as u8,
+                    (p.blue() as f32 / af).round().clamp(0.0, 255.0) as u8,
+                )
+            };
+            crop.put_pixel(x, y, Rgba([r, g, b, a]));
+        }
+    }
+
+    let blurred = if blur_radius > 0.1 {
+        image::imageops::blur(&crop, blur_radius)
+    } else {
+        crop
+    };
+
+    let sx = (rx - cx0).max(0) as u32;
+    let sy = (ry - cy0).max(0) as u32;
+    let sw = (rw as u32).min(cw.saturating_sub(sx)).max(1);
+    let sh = (rh as u32).min(ch.saturating_sub(sy)).max(1);
+    let sliced = image::imageops::crop_imm(&blurred, sx, sy, sw, sh).to_image();
+    let mut glass_pm = rgba_to_pixmap(&sliced)?;
+    if radius > 0.01 {
+        apply_filter(&mut glass_pm, &Filter::Round(radius))?;
+    }
+    target.draw_pixmap(
+        rx.max(0),
+        ry.max(0),
+        glass_pm.as_ref(),
+        &PixmapPaint::default(),
+        Transform::identity(),
+        None,
+    );
+    Ok(())
+}
+
+fn draw_box(target: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, bp: &BoxProps) {
+    let Some(path) = rounded_rect_path(x, y, w, h, bp.radius) else {
+        return;
+    };
+    if let Some(bg) = &bp.bg {
+        fill_background(target, &path, bg, RectF { x, y, w, h });
+    }
+    if let Some(border) = bp.border {
+        let inset = border.width * 0.5;
+        if let Some(bpath) = rounded_rect_path(
+            x + inset,
+            y + inset,
+            (w - border.width).max(0.0),
+            (h - border.width).max(0.0),
+            (bp.radius - inset).max(0.0),
+        ) {
+            let mut paint = Paint::default();
+            paint.set_color(to_sk_color(border.color));
+            paint.anti_alias = true;
+            let stroke = Stroke { width: border.width, ..Default::default() };
+            target.stroke_path(&bpath, &paint, &stroke, Transform::identity(), None);
+        }
+    }
+}
+
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Option<SkPath> {
+    let r = radius.min(w * 0.5).min(h * 0.5).max(0.0);
+    let mut pb = PathBuilder::new();
+    if r <= 0.01 {
+        pb.push_rect(tiny_skia::Rect::from_xywh(x, y, w, h)?);
+        return pb.finish();
+    }
+    // Cubic Bezier circle approximation constant.
+    let k = r * 0.5522848;
+    let x2 = x + w;
+    let y2 = y + h;
+
+    pb.move_to(x + r, y);
+    pb.line_to(x2 - r, y);
+    pb.cubic_to(x2 - r + k, y, x2, y + r - k, x2, y + r);
+    pb.line_to(x2, y2 - r);
+    pb.cubic_to(x2, y2 - r + k, x2 - r + k, y2, x2 - r, y2);
+    pb.line_to(x + r, y2);
+    pb.cubic_to(x + r - k, y2, x, y2 - r + k, x, y2 - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+fn fit_image(src: &RgbaImage, tw: u32, th: u32, fit: Fit, focus: Focus) -> RgbaImage {
+    let (sw, sh) = src.dimensions();
+    if sw == 0 || sh == 0 || tw == 0 || th == 0 {
+        return RgbaImage::new(tw.max(1), th.max(1));
+    }
+    match fit {
+        Fit::Fill => image::imageops::resize(src, tw, th, FilterType::Lanczos3),
+        Fit::Cover => {
+            let (sx, sy, cw, ch) = probe::compute_cover_crop(src, tw, th, focus);
+            let cropped = image::imageops::crop_imm(src, sx, sy, cw, ch).to_image();
+            image::imageops::resize(&cropped, tw, th, FilterType::Lanczos3)
+        }
+        Fit::Contain => {
+            let scale = (tw as f32 / sw as f32).min(th as f32 / sh as f32);
+            let rw = (sw as f32 * scale).round().max(1.0) as u32;
+            let rh = (sh as f32 * scale).round().max(1.0) as u32;
+            let resized = image::imageops::resize(src, rw, rh, FilterType::Lanczos3);
+            let mut canvas = RgbaImage::from_pixel(tw, th, Rgba([0, 0, 0, 0]));
+            let ox = ((tw - rw) / 2) as i64;
+            let oy = ((th - rh) / 2) as i64;
+            image::imageops::overlay(&mut canvas, &resized, ox, oy);
+            canvas
+        }
+    }
+}
+
+fn apply_filter(pm: &mut Pixmap, filter: &Filter) -> Result<(), String> {
+    match *filter {
+        Filter::Blur(radius) => {
+            if radius > 0.1 {
+                let rgba = pixmap_to_rgba(pm);
+                let blurred = image::imageops::blur(&rgba, radius);
+                *pm = rgba_to_pixmap(&blurred)?;
+            }
+        }
+        Filter::Dim(factor) => {
+            let keep = 1.0 - factor;
+            for p in pm.pixels_mut() {
+                let r = (p.red() as f32 * keep).round() as u8;
+                let g = (p.green() as f32 * keep).round() as u8;
+                let b = (p.blue() as f32 * keep).round() as u8;
+                let a = p.alpha();
+                if let Some(np) = PremultipliedColorU8::from_rgba(r.min(a), g.min(a), b.min(a), a) {
+                    *p = np;
+                }
+            }
+        }
+        Filter::Tint(c, factor) => {
+            let keep = 1.0 - factor;
+            for p in pm.pixels_mut() {
+                let a = p.alpha();
+                if a == 0 {
+                    continue;
+                }
+                let af = a as f32 / 255.0;
+                let r = ((p.red() as f32 * keep) + (c.r as f32 * af * factor)).round().clamp(0.0, 255.0) as u8;
+                let g = ((p.green() as f32 * keep) + (c.g as f32 * af * factor)).round().clamp(0.0, 255.0) as u8;
+                let b = ((p.blue() as f32 * keep) + (c.b as f32 * af * factor)).round().clamp(0.0, 255.0) as u8;
+                if let Some(np) = PremultipliedColorU8::from_rgba(r.min(a), g.min(a), b.min(a), a) {
+                    *p = np;
+                }
+            }
+        }
+        Filter::Opacity(factor) => {
+            for p in pm.pixels_mut() {
+                let a = (p.alpha() as f32 * factor).round() as u8;
+                let r = (p.red() as f32 * factor).round().min(a as f32) as u8;
+                let g = (p.green() as f32 * factor).round().min(a as f32) as u8;
+                let b = (p.blue() as f32 * factor).round().min(a as f32) as u8;
+                if let Some(np) = PremultipliedColorU8::from_rgba(r, g, b, a) {
+                    *p = np;
+                }
+            }
+        }
+        Filter::Round(radius) => {
+            let w = pm.width();
+            let h = pm.height();
+            let mut mask = Pixmap::new(w, h).ok_or("failed allocating round mask")?;
+            if let Some(path) = rounded_rect_path(0.0, 0.0, w as f32, h as f32, radius) {
+                let mut paint = Paint::default();
+                paint.set_color(SkColor::WHITE);
+                paint.anti_alias = true;
+                mask.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                let mut mp = PixmapPaint::default();
+                mp.blend_mode = BlendMode::DestinationIn;
+                pm.draw_pixmap(0, 0, mask.as_ref(), &mp, Transform::identity(), None);
+            }
+        }
+        Filter::Grayscale => {
+            for p in pm.pixels_mut() {
+                let a = p.alpha();
+                let l = (0.2126 * p.red() as f32 + 0.7152 * p.green() as f32 + 0.0722 * p.blue() as f32)
+                    .round()
+                    .min(a as f32) as u8;
+                if let Some(np) = PremultipliedColorU8::from_rgba(l, l, l, a) {
+                    *p = np;
+                }
+            }
+        }
+        Filter::Fade { dir, span, color } => {
+            let w = pm.width().max(1) as f32;
+            let h = pm.height().max(1) as f32;
+            let pw = pm.width() as usize;
+            for (idx, p) in pm.pixels_mut().iter_mut().enumerate() {
+                let x = (idx % pw) as f32;
+                let y = (idx / pw) as f32;
+                let edge_dist = match dir {
+                    Direction::Bottom => (h - 1.0 - y) / h,
+                    Direction::Top => y / h,
+                    Direction::Right => (w - 1.0 - x) / w,
+                    Direction::Left => x / w,
+                };
+                if edge_dist >= span {
+                    continue;
+                }
+                let raw = (1.0 - edge_dist / span).clamp(0.0, 1.0);
+                // Smoothstep falloff for natural edge transitions.
+                let t = raw * raw * (3.0 - 2.0 * raw);
+                match color {
+                    None => {
+                        let keep = 1.0 - t;
+                        let a = (p.alpha() as f32 * keep).round() as u8;
+                        let r = (p.red() as f32 * keep).round().min(a as f32) as u8;
+                        let g = (p.green() as f32 * keep).round().min(a as f32) as u8;
+                        let b = (p.blue() as f32 * keep).round().min(a as f32) as u8;
+                        if let Some(np) = PremultipliedColorU8::from_rgba(r, g, b, a) {
+                            *p = np;
+                        }
+                    }
+                    Some(c) => {
+                        let src_a = t * (c.a as f32 / 255.0);
+                        let inv_a = 1.0 - src_a;
+                        let out_r = (c.r as f32 * src_a + p.red() as f32 * inv_a).round().clamp(0.0, 255.0) as u8;
+                        let out_g = (c.g as f32 * src_a + p.green() as f32 * inv_a).round().clamp(0.0, 255.0) as u8;
+                        let out_b = (c.b as f32 * src_a + p.blue() as f32 * inv_a).round().clamp(0.0, 255.0) as u8;
+                        let out_a = (src_a * 255.0 + p.alpha() as f32 * inv_a).round().clamp(0.0, 255.0) as u8;
+                        if let Some(np) = PremultipliedColorU8::from_rgba(
+                            out_r.min(out_a),
+                            out_g.min(out_a),
+                            out_b.min(out_a),
+                            out_a,
+                        ) {
+                            *p = np;
+                        }
+                    }
+                }
+            }
+        }
+        Filter::Grain(strength) => {
+            if strength > 0.0001 {
+                let pw = pm.width();
+                let amp = strength * 255.0;
+                for (idx, p) in pm.pixels_mut().iter_mut().enumerate() {
+                    let a = p.alpha();
+                    if a == 0 {
+                        continue;
+                    }
+                    let x = idx as u32 % pw;
+                    let y = idx as u32 / pw;
+                    let mut h = x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263));
+                    h = (h ^ (h >> 13)).wrapping_mul(1274126177);
+                    h ^= h >> 16;
+                    let n = ((h as f32 / u32::MAX as f32) * 2.0 - 1.0) * amp * (a as f32 / 255.0);
+                    let r = (p.red() as f32 + n).round().clamp(0.0, a as f32) as u8;
+                    let g = (p.green() as f32 + n).round().clamp(0.0, a as f32) as u8;
+                    let b = (p.blue() as f32 + n).round().clamp(0.0, a as f32) as u8;
+                    if let Some(np) = PremultipliedColorU8::from_rgba(r, g, b, a) {
+                        *p = np;
+                    }
+                }
+            }
+        }
+        Filter::Scrim(_) | Filter::Glass(_) | Filter::Shadow { .. } => {}
+    }
+    Ok(())
+}
+
+pub fn render_debug_overlay(
+    base: &Pixmap,
+    nodes: &[ResolvedNode],
+    diagnostics: &[Diagnostic],
+    font_ctx: &mut FontCtx,
+) -> Pixmap {
+    let mut pm = base.clone();
+    let mut flagged: HashMap<&str, &str> = HashMap::new();
+    for d in diagnostics {
+        let entry = flagged.entry(d.node.as_str()).or_insert(d.severity);
+        if d.severity == "error" || (d.severity == "warning" && *entry == "hint") {
+            *entry = d.severity;
+        }
+    }
+    draw_debug_nodes(&mut pm, nodes, &flagged, font_ctx);
+    pm
+}
+
+fn draw_debug_nodes(
+    pm: &mut Pixmap,
+    nodes: &[ResolvedNode],
+    flagged: &HashMap<&str, &str>,
+    font_ctx: &mut FontCtx,
+) {
+    for n in nodes {
+        let sev = flagged.get(n.id.as_str()).copied();
+        let is_bad = matches!(sev, Some("error") | Some("warning"));
+        let color = match sev {
+            Some("error") | Some("warning") => Color { r: 239, g: 68, b: 68, a: 230 },
+            Some("hint") => Color { r: 245, g: 158, b: 11, a: 220 },
+            _ => Color { r: 6, g: 182, b: 212, a: 190 },
+        };
+        if let Some(path) = rounded_rect_path(n.rect.x, n.rect.y, n.rect.w, n.rect.h, 0.0) {
+            let mut paint = Paint::default();
+            paint.set_color(to_sk_color(color));
+            let stroke = Stroke { width: if is_bad { 2.5 } else { 1.5 }, ..Default::default() };
+            pm.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+        // Compact label pill just above top-left of node rect (clamped inside canvas).
+        let label_w = (n.id.len() as f32 * 7.5 + 8.0).max(24.0);
+        let lx = n.rect.x.clamp(0.0, (pm.width() as f32 - label_w).max(0.0));
+        let ly = (n.rect.y - 16.0).clamp(0.0, (pm.height() as f32 - 16.0).max(0.0));
+        if let Some(bg) = rounded_rect_path(lx, ly, label_w, 16.0, 2.0) {
+            let mut paint = Paint::default();
+            paint.set_color(to_sk_color(color));
+            pm.fill_path(&bg, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+        if let Ok(shaped) = font_ctx.shape(&n.id, 11.0, 1.1, true, crate::dsl::Align::Start, None, Some(label_w)) {
+            let tw = pm.width() as i32;
+            let th = pm.height() as i32;
+            let pixels = pm.pixels_mut();
+            let ox = (lx + 3.0) as i32;
+            let oy = (ly + 1.0) as i32;
+            shaped.buffer.draw(
+                &mut font_ctx.font_system,
+                &mut font_ctx.swash_cache,
+                CtColor::rgb(255, 255, 255),
+                |gx, gy, gw, gh, c| {
+                    let a = c.a();
+                    if a == 0 {
+                        return;
+                    }
+                    let src_a = a as f32 / 255.0;
+                    let inv_a = 1.0 - src_a;
+                    for py in 0..gh as i32 {
+                        let ty = oy + gy + py;
+                        if ty < 0 || ty >= th {
+                            continue;
+                        }
+                        for px in 0..gw as i32 {
+                            let tx = ox + gx + px;
+                            if tx < 0 || tx >= tw {
+                                continue;
+                            }
+                            let idx = (ty * tw + tx) as usize;
+                            let dst = pixels[idx];
+                            let r = (255.0 * src_a + dst.red() as f32 * inv_a).round().clamp(0.0, 255.0) as u8;
+                            let g = (255.0 * src_a + dst.green() as f32 * inv_a).round().clamp(0.0, 255.0) as u8;
+                            let b = (255.0 * src_a + dst.blue() as f32 * inv_a).round().clamp(0.0, 255.0) as u8;
+                            if let Some(p) = PremultipliedColorU8::from_rgba(r, g, b, 255) {
+                                pixels[idx] = p;
+                            }
+                        }
+                    }
+                },
+            );
+        }
+        draw_debug_nodes(pm, &n.children, flagged, font_ctx);
+    }
+}
+
+pub fn save_pixmap(pm: &Pixmap, path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating output dir '{}': {e}", parent.display()))?;
+        }
+    }
+    let rgba = pixmap_to_rgba(pm);
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    if ext == "jpg" || ext == "jpeg" {
+        DynamicImage::ImageRgba8(rgba)
+            .to_rgb8()
+            .save(path)
+            .map_err(|e| format!("failed saving '{}': {e}", path.display()))
+    } else {
+        rgba.save(path)
+            .map_err(|e| format!("failed saving '{}': {e}", path.display()))
+    }
+}
+
+pub fn pixmap_to_rgba(pm: &Pixmap) -> RgbaImage {
+    let mut buf = vec![0u8; (pm.width() * pm.height() * 4) as usize];
+    for (i, p) in pm.pixels().iter().enumerate() {
+        let a = p.alpha();
+        let (r, g, b) = if a == 0 {
+            (0, 0, 0)
+        } else if a == 255 {
+            (p.red(), p.green(), p.blue())
+        } else {
+            let af = a as f32 / 255.0;
+            (
+                (p.red() as f32 / af).round().clamp(0.0, 255.0) as u8,
+                (p.green() as f32 / af).round().clamp(0.0, 255.0) as u8,
+                (p.blue() as f32 / af).round().clamp(0.0, 255.0) as u8,
+            )
+        };
+        let o = i * 4;
+        buf[o] = r;
+        buf[o + 1] = g;
+        buf[o + 2] = b;
+        buf[o + 3] = a;
+    }
+    ImageBuffer::from_raw(pm.width(), pm.height(), buf).expect("valid buffer size")
+}
+
+fn rgba_to_pixmap(img: &RgbaImage) -> Result<Pixmap, String> {
+    let mut pm = Pixmap::new(img.width(), img.height())
+        .ok_or("failed allocating pixmap from image")?;
+    for (dst, src) in pm.pixels_mut().iter_mut().zip(img.pixels()) {
+        let [r, g, b, a] = src.0;
+        let af = a as f32 / 255.0;
+        let pr = (r as f32 * af).round().min(a as f32) as u8;
+        let pg = (g as f32 * af).round().min(a as f32) as u8;
+        let pb = (b as f32 * af).round().min(a as f32) as u8;
+        if let Some(p) = PremultipliedColorU8::from_rgba(pr, pg, pb, a) {
+            *dst = p;
+        }
+    }
+    Ok(pm)
+}
+
+fn to_sk_color(c: Color) -> SkColor {
+    SkColor::from_rgba8(c.r, c.g, c.b, c.a)
+}
+
+/// Sample median WCAG relative luminance of rendered backdrop inside `rect`,
+/// compositing over optional parent canvas when rendering on an offscreen surface.
+fn sample_backdrop_luminance(
+    pm: &Pixmap,
+    rect: RectF,
+    fallback_bg: Option<(&Pixmap, RectF)>,
+) -> f32 {
+    let pw = pm.width() as i32;
+    let ph = pm.height() as i32;
+    let x0 = (rect.x.floor() as i32).clamp(0, pw);
+    let y0 = (rect.y.floor() as i32).clamp(0, ph);
+    let x1 = (rect.right().ceil() as i32).clamp(0, pw);
+    let y1 = (rect.bottom().ceil() as i32).clamp(0, ph);
+    if x1 <= x0 || y1 <= y0 {
+        return 0.0;
+    }
+
+    let step_x = ((x1 - x0) / 20).max(1);
+    let step_y = ((y1 - y0) / 20).max(1);
+    let pixels = pm.pixels();
+    let mut lums = Vec::with_capacity(400);
+
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            let mut p = pixels[(y * pw + x) as usize];
+            if p.alpha() < 255 {
+                if let Some((bg_pm, bg_rect)) = fallback_bg {
+                    let bx = (bg_rect.x.floor() as i32 + (x - x0)).clamp(0, bg_pm.width() as i32 - 1);
+                    let by = (bg_rect.y.floor() as i32 + (y - y0)).clamp(0, bg_pm.height() as i32 - 1);
+                    let bp = bg_pm.pixels()[(by * bg_pm.width() as i32 + bx) as usize];
+                    let inv_a = 1.0 - (p.alpha() as f32 / 255.0);
+                    let r = (p.red() as f32 + bp.red() as f32 * inv_a).round().clamp(0.0, 255.0) as u8;
+                    let g = (p.green() as f32 + bp.green() as f32 * inv_a).round().clamp(0.0, 255.0) as u8;
+                    let b = (p.blue() as f32 + bp.blue() as f32 * inv_a).round().clamp(0.0, 255.0) as u8;
+                    let a = (p.alpha() as f32 + bp.alpha() as f32 * inv_a).round().clamp(0.0, 255.0) as u8;
+                    if let Some(comp) = PremultipliedColorU8::from_rgba(r.min(a), g.min(a), b.min(a), a) {
+                        p = comp;
+                    }
+                }
+            }
+            let a = p.alpha();
+            let (r, g, b) = if a == 0 {
+                (0, 0, 0)
+            } else {
+                let af = a as f32 / 255.0;
+                (
+                    (p.red() as f32 / af).round().clamp(0.0, 255.0) as u8,
+                    (p.green() as f32 / af).round().clamp(0.0, 255.0) as u8,
+                    (p.blue() as f32 / af).round().clamp(0.0, 255.0) as u8,
+                )
+            };
+            lums.push(relative_luminance(r, g, b));
+            x += step_x;
+        }
+        y += step_y;
+    }
+
+    if lums.is_empty() {
+        return 0.0;
+    }
+    lums.sort_by(|a, b| a.total_cmp(b));
+    lums[lums.len() / 2]
+}
+
+pub fn contrast_ratio(l1: f32, l2: f32) -> f32 {
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+pub fn pick_auto_text_color(backdrop_lum: f32) -> Color {
+    let dark = Color { r: 15, g: 23, b: 42, a: 255 }; // #0f172a
+    let white_ratio = contrast_ratio(1.0, backdrop_lum);
+    let dark_ratio = contrast_ratio(relative_luminance(dark.r, dark.g, dark.b), backdrop_lum);
+    if white_ratio >= dark_ratio {
+        Color::WHITE
+    } else {
+        dark
+    }
+}
+
+pub fn relative_luminance(r: u8, g: u8, b: u8) -> f32 {
+    fn chan(v: u8) -> f32 {
+        let s = v as f32 / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    0.2126 * chan(r) + 0.7152 * chan(g) + 0.0722 * chan(b)
+}

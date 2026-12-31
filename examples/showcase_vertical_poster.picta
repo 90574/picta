@@ -1,0 +1,14 @@
+# Vertical CJK print poster + multi-preset responsive export (poster / og / square)
+canvas poster #d8dce0
+  img "assets/misty_sea.jpg" fit=cover focus=auto | fade(bottom, 0.26, #1b232888)
+
+  # Traditional right-to-left vertical Songti Light typography printed directly in the upper-left fog
+  text "雾海与孤礁\n「冬日清晨」" @top-left margin=64,68 size=64 serif light vertical tracking=8 line-height=1.55 color=#1d2327
+
+  # Quiet counterweight at top-right
+  text "WINTER  RECITAL" @top-right margin=72,64 size=11 weight=medium tracking=3.5 color=#333c42
+
+  # Concert colophon anchored at bottom-left
+  col @bottom-left margin=48,68 gap=4
+    text "2026.12.19  19:30" size=14 weight=medium tracking=2 color=#f4f6f7
+    text "小樽运河旧仓库 · 第三厅" size=14 serif weight=light tracking=1.2 color=#eef2f4
