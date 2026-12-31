@@ -17,34 +17,34 @@ Presets, recipes, and aesthetic Oracle `hint`s exist to raise the floor and help
 
 ## Workflow (Always Follow)
 
-1. *(When composing over an existing photo/screenshot or matching a reference layout)* Run `probe` first to get its palette, `best_text_anchor`, quiet 3×3 zones, and optional editable DSL starting point (`--scaffold`, `--scaffold=vertical`, or `--scaffold=cinema`) without burning vision tokens:
-   - CLI: `picta probe photo.jpg [--scaffold[=auto|vertical|cinema]]`
-   - MCP: `probe(path, base_dir?, scaffold?)`
-2. Write DSL (2-space indentation, root line must be `canvas WxH [#bg|grad(...)]`). Prefer `focus=auto`, `@auto*`, `balance`, `color=auto`, `fit`, and `| scrim(auto)` so output passes WCAG, bounds, and aesthetics on Turn 1.
+1. *(When composing over an existing photo/screenshot or matching a reference layout)* Run `probe` (or `explore` for a 4-direction 2×2 preview sheet) first without burning vision tokens:
+   - CLI: `picta probe photo.jpg [--scaffold[=auto|vertical|cinema]]` or `picta explore photo.jpg --title "..." -o sheet.png`
+   - MCP: `probe(path, base_dir?, scaffold?)` or `explore(path, title, output, ...)`
+2. Write DSL (2-space indentation, root line must be `canvas WxH|preset [#bg|grad(...)]`; optional top-level `let k = v` and `---` multi-page separators). Prefer `focus=auto`, `@auto*`, `balance`, `color=auto`, `fit`, and `| scrim(auto)` so output passes WCAG, bounds, and aesthetics on Turn 1.
 3. Run via CLI or MCP:
-   - CLI: `picta render spec.picta -o out.png [--debug dbg.png] [--presets og,xhs,square] [--strict]` (use `-` for stdin) or `picta inspect spec.picta [--preset og] [--strict]`
-   - MCP: `render(dsl, output, debug_output?, base_dir?, preset?, strict?)` or `inspect(dsl, base_dir?, preset?, strict?)`
+   - CLI: `picta render spec.picta -o out.png|.jpg|.webp [--debug dbg.png] [--presets og,xhs,square] [--var k=v] [--scale 2] [--quality 85] [--autofix] [--contact-sheet sheet.png] [--strict]` (use `-` for stdin), `picta inspect ...`, or `picta batch tpl.picta --data rows.jsonl|csv --out-dir out/`
+   - MCP: `render(dsl, output, debug_output?, base_dir?, preset?, vars?, scale?, quality?, autofix?, strict?)` or `inspect(...)`
 4. Check returned JSON `status` and `diagnostics`:
    - `"ok"` → passes hard checks (review any `"hint"` aesthetic suggestions if you want extra polish, or pass `--strict`).
    - `"warning"` / `"error"` → apply the quantitative `diagnostics[].fix` and re-render. If layout is still unclear, pass `--debug dbg.png` (red = error/warning, amber = hint, cyan = clean) and view it.
 
 ## DSL Reference
 
-### Primitives (8)
-- `canvas WxH|preset [#hex|grad(#a,#b[,angle])]` — required root (line 1, column 0). Built-in presets: `og` (`1200x630`), `xhs` (`1080x1440`), `bili` (`1920x1080`), `square` (`1080x1080`), `story` (`1080x1920`), `poster` (`900x1200`), `portrait` (`1080x1350`), `wechat` (`900x383`), `banner` (`1500x500`), `a4` (`1240x1754`).
+### Primitives (10)
+- `canvas WxH|preset [#hex|grad(#a,#b[,angle])]` — required root (line 1, column 0). Presets: `og`, `xhs`, `bili`, `square`, `story`, `poster`, `portrait`, `wechat`, `banner`, `a4`. Separate multi-page decks with `---` and declare shared variables with `let k = v` + `{{k|default}}`.
 - `col` / `row` / `rect` — Flexbox containers (`rect` stacks vertically like `col` if it has children).
-  - Props: `pad=N|V,H|T,R,B,L`, `gap=N`, `align=start|center|end`, `justify=start|center|end|between`, `w=N|N%`, `h=N|N%`, `max-w=N|N%`, `max-h=N|N%`, `grow[=N]`, `bg=#hex|grad(#a,#b[,135deg])`, `r=N`, `border=#hex[:width]`, `clip`, `@anchor`, `margin=N|V,H`, `id=name`.
+  - Props: `pad`, `gap`, `align`, `justify`, `w`, `h`, `max-w`, `max-h`, `grow[=N]`, `bg`, `r`, `border`, `clip`, `blend=normal|multiply|screen|overlay|soft-light`, `rotate=<deg>`, `@anchor`, `margin`, `id`.
 - `img "path"` — PNG/JPG/WebP.
-  - Props: `fit=cover|contain|fill`, `focus=auto|center|top|bottom|left|right` (`auto` aligns cover crop to saliency centroid), `w`, `h`, `@anchor`, `margin`, `id`.
+  - Props: `fit=cover|contain|fill`, `focus=auto|center|top|bottom|left|right`, `w`, `h`, `blend`, `rotate`, `@anchor`, `margin`, `id`.
   - Direct child of `canvas` with no `@anchor`/`w`/`h` fills the canvas as a background layer.
-- `text "content"` — auto-wrapping text (`\n`, `**accent/bold**`, and `==highlight==` supported).
-  - Props: `size=N` (default `24`), `fit` / `min-size=N` (auto-shrink to fit `max-w`/`max-h`), `balance` (even line widths to avoid orphan lines), `vertical` (traditional right-to-left vertical CJK columns with vertical punctuation), `color=#hex|auto`, `accent=#hex` (color for `**...**`), `mark=#hex` (pill background for `==...==`), `weight=thin|light|regular|medium|semibold|bold|black` (shorthands `light`, `bold`), `serif` (OS serif / Songti CJK), `tracking=N|Nem` (letter-spacing in px or em), `align=left|center|right`, `font="Family or /path.ttf"`, `line-height=1.25`, `w`, `max-w`, `max-h`, `@anchor`, `margin`, `id`.
-- `icon <name>` or `icon path="M..."` — 30 built-in monochrome vector icons (`check`, `x`, `plus`, `minus`, `arrow-right`, `arrow-left`, `arrow-up`, `arrow-down`, `arrow-up-right`, `chevron-right`, `star`, `heart`, `bolt`, `sparkle`, `flame`, `clock`, `calendar`, `chart`, `trending-up`, `code`, `terminal`, `shield`, `lock`, `globe`, `search`, `layers`, `eye`, `info`, `alert`, `award`) + custom 24×24 SVG path escape hatch (prefer over Emoji to avoid `missing_glyph`).
-  - Props: `size=24`, `color=#hex|auto`, `stroke=2`, `fill`, `@anchor`, `margin`, `id`.
-- `sparkline v1,v2,...` — vector trend line / area sparkline.
-  - Props: `w=200`, `h=56`, `color=#hex`, `fill=#hex` (vertical fade under curve), `stroke=2.5`, `smooth`, `dots`, `@anchor`, `margin`, `id`.
-- `bar <0..1|N%|A/B>` — horizontal progress / comparison bar.
-  - Props: `w=200|N%`, `h=10`, `color=#hex|grad(...)`, `track=#hex`, `r=999`, `@anchor`, `margin`, `id`.
+- `text "content"` — auto-wrapping text (`\n`, `**accent/bold**`, `==highlight==`, and automatic Pangu CJK-Latin spacing; pass `raw` to disable Pangu).
+  - Props: `size=N`, `fit` / `min-size=N`, `balance`, `vertical`, `color=#hex|auto`, `accent=#hex`, `mark=#hex`, `stroke=#hex[:width]`, `outline[=#hex[:width]]`, `weight=thin|light|regular|medium|semibold|bold|black`, `serif`, `tracking=N|Nem`, `align=left|center|right`, `font="Family or /path.ttf"`, `line-height=1.25`, `blend`, `rotate`, `w`, `max-w`, `max-h`, `@anchor`, `margin`, `id`.
+- `icon <name>` or `icon path="M..."` — 30 built-in monochrome vector icons (`check`, `x`, `plus`, `minus`, `arrow-right`, `arrow-left`, `arrow-up`, `arrow-down`, `arrow-up-right`, `chevron-right`, `star`, `heart`, `bolt`, `sparkle`, `flame`, `clock`, `calendar`, `chart`, `trending-up`, `code`, `terminal`, `shield`, `lock`, `globe`, `search`, `layers`, `eye`, `info`, `alert`, `award`) + custom 24×24 SVG path escape hatch.
+  - Props: `size=24`, `color=#hex|auto`, `stroke=2`, `fill`, `blend`, `rotate`, `@anchor`, `margin`, `id`.
+- `sparkline v1,v2,...` — vector trend line / area sparkline. Props: `w`, `h`, `color`, `fill`, `stroke`, `smooth`, `dots`, `blend`, `rotate`, `@anchor`, `margin`, `id`.
+- `bar <0..1|N%|A/B>` — horizontal progress / comparison bar. Props: `w`, `h`, `color`, `track`, `r`, `blend`, `rotate`, `@anchor`, `margin`, `id`.
+- `qr "payload"` — pure-Rust ISO/IEC 18004 scannable QR code. Props: `size=120`, `color=#18181b`, `bg=#ffffff|none`, `dots`, `quiet=2`, `r=6`, `blend`, `rotate`, `@anchor`, `margin`, `id`.
+- `seal "印文"` — traditional Chinese/Japanese square chop stamp (1–4 chars). Props: `size=56`, `color=#b83220eb`, `style=baiwen|zhuwen` (shorthands `baiwen`/`zhuwen`), `r=4`, `rough`/`clean`, `blend`, `rotate`, `@anchor`, `margin`, `id`.
 
 ### Semantic Anchors (`@anchor`)
 Overlay relative to parent (excluded from sibling flex flow):
@@ -70,6 +70,11 @@ Chainable left-to-right on `img`, `rect`, `col`, or `row`:
 - `glass([radius])` — frosted glass blur of pixels beneath node (default `16`)
 - `shadow([dx, dy, blur, #hex])` — soft drop shadow behind node (default `0, 12, 24, #0000005a`)
 - `grain([strength])` — subtle deterministic film grain (default `0.035`)
+- `duotone(#dark, #light)` — maps luminance between two ink tones
+- `vignette([strength])` — smooth radial lens darkening (default `0.45`)
+- `contrast(factor)` / `saturate(factor)` / `warmth(-1..1)` — darkroom color grading
+- `mask(circle|arch|pill)` — geometric alpha masking
+- `frame(mac|browser|phone[, #bg])` — restrained device/window framing for screenshots
 - `scrim(auto|0..1)` — (on `text`) paints minimum dark/light rounded scrim behind text when WCAG contrast is too low
 
 ## Visual & Aesthetic Oracle Rules

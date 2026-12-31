@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
@@ -7,7 +8,7 @@ use crate::dsl;
 use crate::font::FontCtx;
 use crate::layout::resolve_path;
 use crate::probe;
-use crate::{execute_dsl, RunOptions};
+use crate::{execute_dsl, execute_explore, RunOptions};
 
 /// Run synchronous stdio JSON-RPC 2.0 MCP server (2 minimal tools: `render`, `inspect`).
 pub fn serve_stdio(font_ctx: &mut FontCtx) -> Result<(), String> {
@@ -85,7 +86,11 @@ fn tools_list() -> Value {
                         "debug_output": { "type": "string", "description": "Optional path for annotated bounding-box debug PNG." },
                         "base_dir": { "type": "string", "description": "Optional base directory for relative img paths." },
                         "preset": { "type": "string", "description": "Optional canvas preset or WxH override (og, xhs, bili, square, story, poster, portrait, wechat, banner, a4)." },
-                        "strict": { "type": "boolean", "description": "Promote aesthetic hints (upscale_blur, orphan_line, tight_edge, flat_hierarchy, box_in_box, pill_overload, low_whitespace) to warnings." }
+                        "vars": { "type": "object", "description": "Optional template variables for {{key}} placeholders." },
+                        "scale": { "type": "number", "description": "Optional DPI multiplier (e.g. 2 for crisp 2x Retina export)." },
+                        "quality": { "type": "integer", "description": "JPEG quality 1..100 (default 90)." },
+                        "autofix": { "type": "boolean", "description": "Automatically apply deterministic safe fixes for clipping, contrast, and orphan lines." },
+                        "strict": { "type": "boolean", "description": "Promote aesthetic hints to warnings." }
                     }
                 }
             },
@@ -99,6 +104,9 @@ fn tools_list() -> Value {
                         "dsl": { "type": "string", "description": "Picta DSL script." },
                         "base_dir": { "type": "string", "description": "Optional base directory for relative img paths." },
                         "preset": { "type": "string", "description": "Optional canvas preset or WxH override." },
+                        "vars": { "type": "object", "description": "Optional template variables for {{key}} placeholders." },
+                        "scale": { "type": "number", "description": "Optional DPI multiplier." },
+                        "autofix": { "type": "boolean", "description": "Auto-apply deterministic safe fixes." },
                         "strict": { "type": "boolean", "description": "Promote aesthetic hints to warnings." }
                     }
                 }
@@ -115,9 +123,41 @@ fn tools_list() -> Value {
                         "scaffold": { "type": ["boolean", "string"], "description": "Emit an editable Picta DSL starting point: true/'auto', 'vertical' (Eastern vertical CJK), or 'cinema'." }
                     }
                 }
+            },
+            {
+                "name": "explore",
+                "description": "Generate 4 distinct editorial poster directions (Editorial, Vertical, Cinema, Duotone) from a photo + title, render a numbered 2x2 contact sheet, and return all 4 editable DSL scripts.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["path", "title", "output"],
+                    "properties": {
+                        "path": { "type": "string", "description": "Backdrop image path." },
+                        "title": { "type": "string", "description": "Headline text." },
+                        "subtitle": { "type": "string", "description": "Optional supporting subtitle." },
+                        "output": { "type": "string", "description": "Output path for the 2x2 contact sheet (.png, .jpg, .webp)." },
+                        "base_dir": { "type": "string", "description": "Optional base directory for relative paths." },
+                        "preset": { "type": "string", "description": "Optional canvas preset or WxH override." },
+                        "quality": { "type": "integer", "description": "JPEG quality 1..100 (default 90)." }
+                    }
+                }
             }
         ]
     })
+}
+
+fn parse_vars(val: Option<&Value>) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if let Some(obj) = val.and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            let s = match v {
+                Value::String(s) => s.clone(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            };
+            out.insert(k.clone(), s);
+        }
+    }
+    out
 }
 
 fn call_tool(params: &Value, font_ctx: &mut FontCtx) -> Value {
@@ -131,6 +171,10 @@ fn call_tool(params: &Value, font_ctx: &mut FontCtx) -> Value {
             let debug = args.get("debug_output").and_then(|v| v.as_str());
             let base = args.get("base_dir").and_then(|v| v.as_str()).unwrap_or(".");
             let strict = args.get("strict").and_then(|v| v.as_bool()).unwrap_or(false);
+            let autofix = args.get("autofix").and_then(|v| v.as_bool()).unwrap_or(false);
+            let scale = args.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            let quality = args.get("quality").and_then(|v| v.as_u64()).unwrap_or(90).clamp(1, 100) as u8;
+            let vars = parse_vars(args.get("vars"));
             let preset = args
                 .get("preset")
                 .and_then(|v| v.as_str())
@@ -147,6 +191,10 @@ fn call_tool(params: &Value, font_ctx: &mut FontCtx) -> Value {
                         include_nodes: false,
                         strict,
                         size_override,
+                        scale,
+                        quality,
+                        autofix,
+                        vars: Some(&vars),
                     },
                 )
                 .map(|r| serde_json::to_string(&r).unwrap_or_else(|_| "{}".into())),
@@ -158,6 +206,9 @@ fn call_tool(params: &Value, font_ctx: &mut FontCtx) -> Value {
             let dsl_src = args.get("dsl").and_then(|v| v.as_str()).ok_or("missing 'dsl'");
             let base = args.get("base_dir").and_then(|v| v.as_str()).unwrap_or(".");
             let strict = args.get("strict").and_then(|v| v.as_bool()).unwrap_or(false);
+            let autofix = args.get("autofix").and_then(|v| v.as_bool()).unwrap_or(false);
+            let scale = args.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+            let vars = parse_vars(args.get("vars"));
             let preset = args
                 .get("preset")
                 .and_then(|v| v.as_str())
@@ -174,6 +225,10 @@ fn call_tool(params: &Value, font_ctx: &mut FontCtx) -> Value {
                         include_nodes: true,
                         strict,
                         size_override,
+                        scale,
+                        quality: 90,
+                        autofix,
+                        vars: Some(&vars),
                     },
                 )
                 .map(|r| serde_json::to_string(&r).unwrap_or_else(|_| "{}".into())),
@@ -196,6 +251,28 @@ fn call_tool(params: &Value, font_ctx: &mut FontCtx) -> Value {
                         .map(|r| serde_json::to_string(&r).unwrap_or_else(|_| "{}".into()))
                 }
                 Err(e) => Err(e.to_string()),
+            }
+        }
+        "explore" => {
+            let path = args.get("path").and_then(|v| v.as_str()).ok_or("missing 'path'");
+            let title = args.get("title").and_then(|v| v.as_str()).ok_or("missing 'title'");
+            let subtitle = args.get("subtitle").and_then(|v| v.as_str()).unwrap_or("");
+            let output = args.get("output").and_then(|v| v.as_str()).ok_or("missing 'output'");
+            let base = args.get("base_dir").and_then(|v| v.as_str()).unwrap_or(".");
+            let quality = args.get("quality").and_then(|v| v.as_u64()).unwrap_or(90).clamp(1, 100) as u8;
+            let preset = args
+                .get("preset")
+                .and_then(|v| v.as_str())
+                .map(dsl::parse_size_or_preset)
+                .transpose();
+            match (path, title, output, preset) {
+                (Ok(p), Ok(t), Ok(o), Ok(size_override)) => {
+                    let full = resolve_path(Path::new(base), p);
+                    execute_explore(&full, t, subtitle, Path::new(o), size_override, quality, font_ctx)
+                        .map(|v| serde_json::to_string(&v).unwrap_or_else(|_| "{}".into()))
+                }
+                (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) => Err(e.to_string()),
+                (_, _, _, Err(e)) => Err(e),
             }
         }
         other => Err(format!("unknown tool '{other}'")),

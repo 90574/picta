@@ -4,16 +4,16 @@ use std::path::Path;
 use cosmic_text::Color as CtColor;
 use image::{imageops::FilterType, DynamicImage, ImageBuffer, Rgba, RgbaImage};
 use tiny_skia::{
-    BlendMode, Color as SkColor, FillRule, GradientStop, LineCap, LineJoin, LinearGradient, Paint,
-    Path as SkPath, PathBuilder, Pixmap, PixmapPaint, Point, PremultipliedColorU8, SpreadMode,
-    Stroke, Transform,
+    BlendMode, Color as SkColor, FillRule, FilterQuality, GradientStop, LineCap, LineJoin,
+    LinearGradient, Paint, Path as SkPath, PathBuilder, Pixmap, PixmapPaint, Point,
+    PremultipliedColorU8, SpreadMode, Stroke, Transform,
 };
 
 use crate::dsl::{
-    Align, Background, BoxProps, Color, Direction, Document, Filter, Fit, Focus, FontWeight,
-    NodeKind, TextColor,
+    Align, Background, BlendKind, BoxProps, Color, Direction, Document, Filter, Fit, Focus,
+    FontWeight, FrameKind, MaskShape, NodeKind, SealStyle, TextColor,
 };
-use crate::font::{FontCtx, TextStyle};
+use crate::font::{compute_glyph_offsets, FontCtx, TextStyle};
 use crate::layout::{resolve_path, RectF, ResolvedNode};
 use crate::oracle::Diagnostic;
 use crate::probe;
@@ -109,7 +109,11 @@ fn paint_node(
         .filters
         .iter()
         .any(|f| !matches!(f, Filter::Scrim(_) | Filter::Glass(_) | Filter::Shadow { .. }));
-    let needs_offscreen = has_post_filters || box_clip.is_some();
+    let blend_mode = to_blend_mode(rnode.node.common.blend);
+    let rotate_deg = rnode.node.common.rotate;
+    let has_rotate = rotate_deg.abs() > 0.01;
+    let has_blend = rnode.node.common.blend != BlendKind::Normal;
+    let needs_offscreen = has_post_filters || box_clip.is_some() || has_blend || has_rotate;
     if needs_offscreen {
         let lw = rect.w.ceil().max(1.0) as u32;
         let lh = rect.h.ceil().max(1.0) as u32;
@@ -122,14 +126,24 @@ fn paint_node(
         for f in &rnode.node.common.filters {
             apply_filter(&mut local, f)?;
         }
-        target.draw_pixmap(
-            rect.x.round() as i32,
-            rect.y.round() as i32,
-            local.as_ref(),
-            &PixmapPaint::default(),
-            Transform::identity(),
-            None,
-        );
+        let mut paint = PixmapPaint::default();
+        paint.blend_mode = blend_mode;
+        if has_rotate {
+            paint.quality = FilterQuality::Bilinear;
+            let cx = rect.x + rect.w * 0.5;
+            let cy = rect.y + rect.h * 0.5;
+            let tf = Transform::from_translate(rect.x, rect.y).post_rotate_at(rotate_deg, cx, cy);
+            target.draw_pixmap(0, 0, local.as_ref(), &paint, tf, None);
+        } else {
+            target.draw_pixmap(
+                rect.x.round() as i32,
+                rect.y.round() as i32,
+                local.as_ref(),
+                &paint,
+                Transform::identity(),
+                None,
+            );
+        }
     } else {
         paint_node_inner(target, rnode, 0.0, 0.0, font_ctx, base_dir, text_samples, None)?;
     }
@@ -187,9 +201,12 @@ fn paint_node_inner(
             size,
             balance,
             vertical,
+            pangu,
             color,
             accent,
             mark,
+            stroke,
+            outline_only,
             weight,
             serif,
             tracking,
@@ -289,6 +306,7 @@ fn paint_node_inner(
                 accent: *accent,
                 balance: *balance,
                 vertical: *vertical,
+                pangu: *pangu,
             };
 
             let mark_color = mark.unwrap_or_else(|| {
@@ -325,6 +343,7 @@ fn paint_node_inner(
                         accent: None,
                         balance: false,
                         vertical: false,
+                        pangu: false,
                     };
                     let shaped_ch = font_ctx.shape_styled(s, cell_style, None)?;
                     let cell_col = cell
@@ -362,7 +381,8 @@ fn paint_node_inner(
 
             // Paint rounded highlight pills behind `==...==` spans (tagged metadata == 1).
             for run in shaped.buffer.layout_runs() {
-                let extra_total = shaped.tracking * run.glyphs.len().saturating_sub(1) as f32;
+                let (offsets, extra_total) =
+                    compute_glyph_offsets(&run, shaped.tracking, shaped.size, shaped.pangu);
                 let align_dx = match shaped.align {
                     Align::Start => 0.0,
                     Align::Center => -extra_total * 0.5,
@@ -370,7 +390,7 @@ fn paint_node_inner(
                 };
                 let mut span_start: Option<(f32, f32)> = None;
                 for (gi, g) in run.glyphs.iter().enumerate() {
-                    let gx0 = g.x + gi as f32 * shaped.tracking + align_dx;
+                    let gx0 = g.x + offsets[gi] + align_dx;
                     let gx1 = gx0 + g.w;
                     if g.metadata == 1 {
                         span_start = Some(match span_start {
@@ -390,33 +410,50 @@ fn paint_node_inner(
             let oy = y.round() as i32;
             let tw = target.width() as i32;
             let th = target.height() as i32;
-            let pixels = target.pixels_mut();
 
-            for run in shaped.buffer.layout_runs() {
-                let extra_total = shaped.tracking * run.glyphs.len().saturating_sub(1) as f32;
-                let align_dx = match shaped.align {
-                    Align::Start => 0.0,
-                    Align::Center => -extra_total * 0.5,
-                    Align::End => -extra_total,
-                };
-                for (gi, g) in run.glyphs.iter().enumerate() {
-                    let phys = g.physical((gi as f32 * shaped.tracking + align_dx, 0.0), 1.0);
-                    let glyph_color = g.color_opt.unwrap_or(ct_col);
-                    font_ctx.swash_cache.with_pixels(
-                        &mut font_ctx.font_system,
-                        phys.cache_key,
-                        glyph_color,
-                        |px, py, c| {
-                            blend_glyph_pixel(
-                                pixels,
-                                tw,
-                                th,
-                                ox + phys.x + px,
-                                oy + run.line_y as i32 + phys.y + py,
-                                c,
-                            );
-                        },
-                    );
+            if let Some((stroke_col, stroke_w)) = *stroke {
+                draw_stroked_text(
+                    target,
+                    &shaped,
+                    font_ctx,
+                    ox,
+                    oy,
+                    w,
+                    h,
+                    ct_col,
+                    stroke_col,
+                    stroke_w,
+                    *outline_only,
+                );
+            } else {
+                let pixels = target.pixels_mut();
+                for run in shaped.buffer.layout_runs() {
+                    let (offsets, extra_total) =
+                        compute_glyph_offsets(&run, shaped.tracking, shaped.size, shaped.pangu);
+                    let align_dx = match shaped.align {
+                        Align::Start => 0.0,
+                        Align::Center => -extra_total * 0.5,
+                        Align::End => -extra_total,
+                    };
+                    for (gi, g) in run.glyphs.iter().enumerate() {
+                        let phys = g.physical((offsets[gi] + align_dx, 0.0), 1.0);
+                        let glyph_color = g.color_opt.unwrap_or(ct_col);
+                        font_ctx.swash_cache.with_pixels(
+                            &mut font_ctx.font_system,
+                            phys.cache_key,
+                            glyph_color,
+                            |px, py, c| {
+                                blend_glyph_pixel(
+                                    pixels,
+                                    tw,
+                                    th,
+                                    ox + phys.x + px,
+                                    oy + run.line_y as i32 + phys.y + py,
+                                    c,
+                                );
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -466,8 +503,372 @@ fn paint_node_inner(
                 }
             }
         }
+        NodeKind::Qr { content, color, bg, dots, quiet, radius, .. } => {
+            draw_qr(target, RectF { x, y, w, h }, content, *color, *bg, *dots, *quiet, *radius)?;
+        }
+        NodeKind::Seal { content, color, style, radius, rough, .. } => {
+            draw_seal(target, RectF { x, y, w, h }, content, *color, *style, *radius, *rough, font_ctx)?;
+        }
     }
 
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_stroked_text(
+    target: &mut Pixmap,
+    shaped: &crate::font::ShapedText,
+    font_ctx: &mut FontCtx,
+    ox: i32,
+    oy: i32,
+    w: f32,
+    h: f32,
+    fill_col: CtColor,
+    stroke_col: Color,
+    stroke_w: f32,
+    outline_only: bool,
+) {
+    let rad = stroke_w.ceil().clamp(1.0, 12.0) as i32;
+    let pad = rad + 2;
+    let mw = (w.ceil() as i32 + pad * 2).max(1) as usize;
+    let mh = (h.ceil() as i32 + pad * 2).max(1) as usize;
+    let mut alpha_mask = vec![0u8; mw * mh];
+
+    for run in shaped.buffer.layout_runs() {
+        let (offsets, extra_total) =
+            compute_glyph_offsets(&run, shaped.tracking, shaped.size, shaped.pangu);
+        let align_dx = match shaped.align {
+            Align::Start => 0.0,
+            Align::Center => -extra_total * 0.5,
+            Align::End => -extra_total,
+        };
+        for (gi, g) in run.glyphs.iter().enumerate() {
+            let phys = g.physical((offsets[gi] + align_dx, 0.0), 1.0);
+            font_ctx.swash_cache.with_pixels(
+                &mut font_ctx.font_system,
+                phys.cache_key,
+                CtColor::rgba(255, 255, 255, 255),
+                |px, py, c| {
+                    let mx = pad + phys.x + px;
+                    let my = pad + run.line_y as i32 + phys.y + py;
+                    if mx >= 0 && (mx as usize) < mw && my >= 0 && (my as usize) < mh {
+                        let idx = my as usize * mw + mx as usize;
+                        alpha_mask[idx] = alpha_mask[idx].max(c.a());
+                    }
+                },
+            );
+        }
+    }
+
+    // Build circular disk offsets for anti-aliased stroke contour dilation.
+    let mut disk = Vec::new();
+    let r2 = stroke_w * stroke_w;
+    for dy in -rad..=rad {
+        for dx in -rad..=rad {
+            let d2 = (dx * dx + dy * dy) as f32;
+            if d2 <= r2 + stroke_w {
+                let weight = if d2 <= r2 {
+                    1.0
+                } else {
+                    (1.0 - (d2.sqrt() - stroke_w)).clamp(0.0, 1.0)
+                };
+                if weight > 0.01 {
+                    disk.push((dx, dy, weight));
+                }
+            }
+        }
+    }
+
+    let tw = target.width() as i32;
+    let th = target.height() as i32;
+    let pixels = target.pixels_mut();
+    let s_alpha_scale = stroke_col.a as f32 / 255.0;
+
+    for my in 0..mh as i32 {
+        for mx in 0..mw as i32 {
+            let mut max_a = 0.0f32;
+            for &(dx, dy, wt) in &disk {
+                let sx = mx + dx;
+                let sy = my + dy;
+                if sx >= 0 && (sx as usize) < mw && sy >= 0 && (sy as usize) < mh {
+                    let a = alpha_mask[sy as usize * mw + sx as usize] as f32 * wt;
+                    if a > max_a {
+                        max_a = a;
+                    }
+                }
+            }
+            if max_a < 1.0 {
+                continue;
+            }
+            let inner = alpha_mask[my as usize * mw + mx as usize] as f32;
+            let ring_a = if outline_only {
+                (max_a - inner).clamp(0.0, 255.0)
+            } else {
+                max_a
+            };
+            let final_a = (ring_a * s_alpha_scale).round().clamp(0.0, 255.0) as u8;
+            if final_a > 0 {
+                blend_glyph_pixel(
+                    pixels,
+                    tw,
+                    th,
+                    ox + mx - pad,
+                    oy + my - pad,
+                    CtColor::rgba(stroke_col.r, stroke_col.g, stroke_col.b, final_a),
+                );
+            }
+        }
+    }
+
+    if !outline_only {
+        for run in shaped.buffer.layout_runs() {
+            let (offsets, extra_total) =
+                compute_glyph_offsets(&run, shaped.tracking, shaped.size, shaped.pangu);
+            let align_dx = match shaped.align {
+                Align::Start => 0.0,
+                Align::Center => -extra_total * 0.5,
+                Align::End => -extra_total,
+            };
+            for (gi, g) in run.glyphs.iter().enumerate() {
+                let phys = g.physical((offsets[gi] + align_dx, 0.0), 1.0);
+                let glyph_color = g.color_opt.unwrap_or(fill_col);
+                font_ctx.swash_cache.with_pixels(
+                    &mut font_ctx.font_system,
+                    phys.cache_key,
+                    glyph_color,
+                    |px, py, c| {
+                        blend_glyph_pixel(
+                            pixels,
+                            tw,
+                            th,
+                            ox + phys.x + px,
+                            oy + run.line_y as i32 + phys.y + py,
+                            c,
+                        );
+                    },
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_qr(
+    target: &mut Pixmap,
+    rect: RectF,
+    content: &str,
+    color: Color,
+    bg: Option<Color>,
+    dots: bool,
+    quiet: u32,
+    radius: f32,
+) -> Result<(), String> {
+    let matrix = crate::qr::encode(content)?;
+    let side = rect.w.min(rect.h).max(1.0);
+    let ox = rect.x + (rect.w - side) * 0.5;
+    let oy = rect.y + (rect.h - side) * 0.5;
+
+    if let Some(bg_col) = bg {
+        if let Some(bp) = rounded_rect_path(ox, oy, side, side, radius) {
+            let mut paint = Paint::default();
+            paint.set_color(to_sk_color(bg_col));
+            paint.anti_alias = true;
+            target.fill_path(&bp, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+    }
+
+    let total_mods = matrix.size + (quiet as usize) * 2;
+    let cell = side / total_mods as f32;
+    let mut paint = Paint::default();
+    paint.set_color(to_sk_color(color));
+    paint.anti_alias = dots;
+
+    for my in 0..matrix.size {
+        for mx in 0..matrix.size {
+            if !matrix.get(mx, my) {
+                continue;
+            }
+            let px = ox + (mx + quiet as usize) as f32 * cell;
+            let py = oy + (my + quiet as usize) as f32 * cell;
+            let in_finder = (mx < 7 && my < 7)
+                || (mx >= matrix.size - 7 && my < 7)
+                || (mx < 7 && my >= matrix.size - 7);
+            if dots && !in_finder {
+                let r = cell * 0.42;
+                let cx = px + cell * 0.5;
+                let cy = py + cell * 0.5;
+                if let Some(dp) = rounded_rect_path(cx - r, cy - r, r * 2.0, r * 2.0, r) {
+                    target.fill_path(&dp, &paint, FillRule::Winding, Transform::identity(), None);
+                }
+            } else if let Some(rp) = rounded_rect_path(px, py, cell.ceil(), cell.ceil(), 0.0) {
+                target.fill_path(&rp, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_seal(
+    target: &mut Pixmap,
+    rect: RectF,
+    content: &str,
+    color: Color,
+    style: SealStyle,
+    radius: f32,
+    rough: bool,
+    font_ctx: &mut FontCtx,
+) -> Result<(), String> {
+    let side = rect.w.min(rect.h).max(16.0);
+    let lw = side.ceil() as u32;
+    let mut local = Pixmap::new(lw, lw).ok_or("failed allocating seal surface")?;
+    let pad = (side * 0.11).max(2.0);
+    let border_w = (side * 0.07).clamp(1.5, 4.0);
+
+    match style {
+        SealStyle::Baiwen => {
+            if let Some(path) = rounded_rect_path(0.0, 0.0, side, side, radius) {
+                let mut paint = Paint::default();
+                paint.set_color(to_sk_color(color));
+                paint.anti_alias = true;
+                local.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+        SealStyle::Zhuwen => {
+            let inset = border_w * 0.5;
+            if let Some(path) = rounded_rect_path(inset, inset, side - border_w, side - border_w, radius) {
+                let mut paint = Paint::default();
+                paint.set_color(to_sk_color(color));
+                paint.anti_alias = true;
+                let st = Stroke { width: border_w, ..Default::default() };
+                local.stroke_path(&path, &paint, &st, Transform::identity(), None);
+            }
+        }
+    }
+
+    let chars: Vec<char> = content.chars().filter(|c| !c.is_whitespace()).take(4).collect();
+    if !chars.is_empty() {
+        let inner = (side - pad * 2.0).max(8.0);
+        // Traditional chop layout (right-to-left, top-to-bottom):
+        // 1 char: centered; 2 chars: single vertical column; 3-4 chars: 2x2 grid reading right col then left col.
+        let (cells, font_sz): (Vec<(char, f32, f32, f32, f32)>, f32) = match chars.len() {
+            1 => (vec![(chars[0], pad, pad, inner, inner)], inner * 0.82),
+            2 => {
+                let ch_h = inner * 0.5;
+                (
+                    vec![
+                        (chars[0], pad, pad, inner, ch_h),
+                        (chars[1], pad, pad + ch_h, inner, ch_h),
+                    ],
+                    ch_h * 0.86,
+                )
+            }
+            _ => {
+                let half = inner * 0.5;
+                let slots = [
+                    (pad + half, pad),        // top-right
+                    (pad + half, pad + half), // bottom-right
+                    (pad, pad),               // top-left
+                    (pad, pad + half),        // bottom-left
+                ];
+                let list = chars
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &ch)| (ch, slots[i].0, slots[i].1, half, half))
+                    .collect();
+                (list, half * 0.86)
+            }
+        };
+
+        let glyph_col = match style {
+            SealStyle::Baiwen => CtColor::rgba(250, 248, 242, 245),
+            SealStyle::Zhuwen => CtColor::rgba(color.r, color.g, color.b, color.a),
+        };
+        let tw = local.width() as i32;
+        let th = local.height() as i32;
+        let pixels = local.pixels_mut();
+
+        for (ch, cx, cy, cw, ch_h) in cells {
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            let ts = TextStyle {
+                size: font_sz.max(8.0),
+                line_height: 1.0,
+                weight: FontWeight::Bold,
+                serif: true,
+                tracking: 0.0,
+                align: Align::Start,
+                font: None,
+                accent: None,
+                balance: false,
+                vertical: false,
+                pangu: false,
+            };
+            if let Ok(shaped) = font_ctx.shape_styled(s, ts, None) {
+                for run in shaped.buffer.layout_runs() {
+                    let ox = (cx + (cw - run.line_w) * 0.5).round() as i32;
+                    let oy = (cy + (ch_h - font_sz) * 0.5).round() as i32;
+                    for g in run.glyphs.iter() {
+                        let phys = g.physical((0.0, 0.0), 1.0);
+                        font_ctx.swash_cache.with_pixels(
+                            &mut font_ctx.font_system,
+                            phys.cache_key,
+                            glyph_col,
+                            |px, py, c| {
+                                blend_glyph_pixel(
+                                    pixels,
+                                    tw,
+                                    th,
+                                    ox + phys.x + px,
+                                    oy + run.line_y as i32 + phys.y + py,
+                                    c,
+                                );
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Optional restrained stone-carved weathered texture near outer edges.
+    if rough {
+        let w_u = local.width();
+        let h_u = local.height();
+        for (idx, p) in local.pixels_mut().iter_mut().enumerate() {
+            let a = p.alpha();
+            if a == 0 {
+                continue;
+            }
+            let x = idx as u32 % w_u;
+            let y = idx as u32 / w_u;
+            let edge = x.min(y).min(w_u.saturating_sub(1 + x)).min(h_u.saturating_sub(1 + y));
+            let mut h = x.wrapping_mul(2654435761).wrapping_add(y.wrapping_mul(2246822519));
+            h = (h ^ (h >> 13)).wrapping_mul(3266489917);
+            h ^= h >> 16;
+            let rnd = (h & 0xff) as f32 / 255.0;
+            let keep = if edge <= 1 && rnd < 0.28 {
+                0.35
+            } else if rnd < 0.06 {
+                0.78
+            } else {
+                1.0
+            };
+            if keep < 0.999 {
+                let na = (a as f32 * keep).round() as u8;
+                let nr = (p.red() as f32 * keep).round().min(na as f32) as u8;
+                let ng = (p.green() as f32 * keep).round().min(na as f32) as u8;
+                let nb = (p.blue() as f32 * keep).round().min(na as f32) as u8;
+                if let Some(np) = PremultipliedColorU8::from_rgba(nr, ng, nb, na) {
+                    *p = np;
+                }
+            }
+        }
+    }
+
+    let ox = (rect.x + (rect.w - side) * 0.5).round() as i32;
+    let oy = (rect.y + (rect.h - side) * 0.5).round() as i32;
+    target.draw_pixmap(ox, oy, local.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
     Ok(())
 }
 
@@ -1008,6 +1409,134 @@ fn apply_filter(pm: &mut Pixmap, filter: &Filter) -> Result<(), String> {
                 }
             }
         }
+        Filter::Duotone(dark, light) => {
+            for p in pm.pixels_mut() {
+                let a = p.alpha();
+                if a == 0 {
+                    continue;
+                }
+                let af = a as f32 / 255.0;
+                let ur = (p.red() as f32 / af).clamp(0.0, 255.0);
+                let ug = (p.green() as f32 / af).clamp(0.0, 255.0);
+                let ub = (p.blue() as f32 / af).clamp(0.0, 255.0);
+                let t = ((0.2126 * ur + 0.7152 * ug + 0.0722 * ub) / 255.0).clamp(0.0, 1.0);
+                let r = ((dark.r as f32 * (1.0 - t) + light.r as f32 * t) * af).round().clamp(0.0, a as f32) as u8;
+                let g = ((dark.g as f32 * (1.0 - t) + light.g as f32 * t) * af).round().clamp(0.0, a as f32) as u8;
+                let b = ((dark.b as f32 * (1.0 - t) + light.b as f32 * t) * af).round().clamp(0.0, a as f32) as u8;
+                if let Some(np) = PremultipliedColorU8::from_rgba(r, g, b, a) {
+                    *p = np;
+                }
+            }
+        }
+        Filter::Vignette(strength) => {
+            let w = pm.width().max(1) as f32;
+            let h = pm.height().max(1) as f32;
+            let pw = pm.width() as usize;
+            let cx = w * 0.5;
+            let cy = h * 0.5;
+            for (idx, p) in pm.pixels_mut().iter_mut().enumerate() {
+                let a = p.alpha();
+                if a == 0 {
+                    continue;
+                }
+                let nx = ((idx % pw) as f32 - cx) / cx.max(1.0);
+                let ny = ((idx / pw) as f32 - cy) / cy.max(1.0);
+                let dist = (nx * nx + ny * ny).sqrt();
+                let raw = ((dist - 0.55) / 0.85).clamp(0.0, 1.0);
+                let falloff = raw * raw * (3.0 - 2.0 * raw);
+                let keep = (1.0 - falloff * strength).clamp(0.0, 1.0);
+                let r = (p.red() as f32 * keep).round().min(a as f32) as u8;
+                let g = (p.green() as f32 * keep).round().min(a as f32) as u8;
+                let b = (p.blue() as f32 * keep).round().min(a as f32) as u8;
+                if let Some(np) = PremultipliedColorU8::from_rgba(r, g, b, a) {
+                    *p = np;
+                }
+            }
+        }
+        Filter::Contrast(factor) => {
+            for p in pm.pixels_mut() {
+                let a = p.alpha();
+                if a == 0 {
+                    continue;
+                }
+                let af = a as f32 / 255.0;
+                let adj = |c: u8| -> u8 {
+                    let u = (c as f32 / af) / 255.0;
+                    let v = ((u - 0.5) * factor + 0.5).clamp(0.0, 1.0);
+                    (v * 255.0 * af).round().clamp(0.0, a as f32) as u8
+                };
+                if let Some(np) = PremultipliedColorU8::from_rgba(adj(p.red()), adj(p.green()), adj(p.blue()), a) {
+                    *p = np;
+                }
+            }
+        }
+        Filter::Saturate(factor) => {
+            for p in pm.pixels_mut() {
+                let a = p.alpha();
+                if a == 0 {
+                    continue;
+                }
+                let af = a as f32 / 255.0;
+                let r = p.red() as f32 / af;
+                let g = p.green() as f32 / af;
+                let b = p.blue() as f32 / af;
+                let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                let nr = ((l + (r - l) * factor).clamp(0.0, 255.0) * af).round().clamp(0.0, a as f32) as u8;
+                let ng = ((l + (g - l) * factor).clamp(0.0, 255.0) * af).round().clamp(0.0, a as f32) as u8;
+                let nb = ((l + (b - l) * factor).clamp(0.0, 255.0) * af).round().clamp(0.0, a as f32) as u8;
+                if let Some(np) = PremultipliedColorU8::from_rgba(nr, ng, nb, a) {
+                    *p = np;
+                }
+            }
+        }
+        Filter::Warmth(w) => {
+            let dr = w * 26.0;
+            let dg = w * 8.0;
+            let db = -w * 28.0;
+            for p in pm.pixels_mut() {
+                let a = p.alpha();
+                if a == 0 {
+                    continue;
+                }
+                let af = a as f32 / 255.0;
+                let nr = ((p.red() as f32 / af + dr).clamp(0.0, 255.0) * af).round().clamp(0.0, a as f32) as u8;
+                let ng = ((p.green() as f32 / af + dg).clamp(0.0, 255.0) * af).round().clamp(0.0, a as f32) as u8;
+                let nb = ((p.blue() as f32 / af + db).clamp(0.0, 255.0) * af).round().clamp(0.0, a as f32) as u8;
+                if let Some(np) = PremultipliedColorU8::from_rgba(nr, ng, nb, a) {
+                    *p = np;
+                }
+            }
+        }
+        Filter::Mask(shape) => {
+            let w = pm.width();
+            let h = pm.height();
+            let mut mask = Pixmap::new(w, h).ok_or("failed allocating shape mask")?;
+            let path = match shape {
+                MaskShape::Circle => {
+                    let s = w.min(h) as f32;
+                    let ox = (w as f32 - s) * 0.5;
+                    let oy = (h as f32 - s) * 0.5;
+                    rounded_rect_path(ox, oy, s, s, s * 0.5)
+                }
+                MaskShape::Pill => {
+                    let r = w.min(h) as f32 * 0.5;
+                    rounded_rect_path(0.0, 0.0, w as f32, h as f32, r)
+                }
+                MaskShape::Arch => arch_path(w as f32, h as f32),
+            };
+            if let Some(path) = path {
+                let mut paint = Paint::default();
+                paint.set_color(SkColor::WHITE);
+                paint.anti_alias = true;
+                mask.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                let mut mp = PixmapPaint::default();
+                mp.blend_mode = BlendMode::DestinationIn;
+                pm.draw_pixmap(0, 0, mask.as_ref(), &mp, Transform::identity(), None);
+            }
+        }
+        Filter::Frame { kind, bg } => {
+            apply_device_frame(pm, kind, bg)?;
+        }
         Filter::Scrim(_) | Filter::Glass(_) | Filter::Shadow { .. } => {}
     }
     Ok(())
@@ -1104,7 +1633,7 @@ fn draw_debug_nodes(
     }
 }
 
-pub fn save_pixmap(pm: &Pixmap, path: &Path) -> Result<(), String> {
+pub fn save_pixmap_with_quality(pm: &Pixmap, path: &Path, quality: u8) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -1118,14 +1647,152 @@ pub fn save_pixmap(pm: &Pixmap, path: &Path) -> Result<(), String> {
         .unwrap_or("png")
         .to_ascii_lowercase();
     if ext == "jpg" || ext == "jpeg" {
-        DynamicImage::ImageRgba8(rgba)
-            .to_rgb8()
-            .save(path)
-            .map_err(|e| format!("failed saving '{}': {e}", path.display()))
+        let rgb = DynamicImage::ImageRgba8(rgba).to_rgb8();
+        let file = std::fs::File::create(path)
+            .map_err(|e| format!("failed creating '{}': {e}", path.display()))?;
+        let mut writer = std::io::BufWriter::new(file);
+        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, quality.clamp(1, 100));
+        rgb.write_with_encoder(enc)
+            .map_err(|e| format!("failed encoding JPEG '{}': {e}", path.display()))
     } else {
         rgba.save(path)
             .map_err(|e| format!("failed saving '{}': {e}", path.display()))
     }
+}
+
+fn to_blend_mode(b: BlendKind) -> BlendMode {
+    match b {
+        BlendKind::Normal => BlendMode::SourceOver,
+        BlendKind::Multiply => BlendMode::Multiply,
+        BlendKind::Screen => BlendMode::Screen,
+        BlendKind::Overlay => BlendMode::Overlay,
+        BlendKind::SoftLight => BlendMode::SoftLight,
+    }
+}
+
+fn arch_path(w: f32, h: f32) -> Option<SkPath> {
+    let r = (w * 0.5).min(h);
+    let k = r * 0.5522848;
+    let mut pb = PathBuilder::new();
+    pb.move_to(0.0, h);
+    pb.line_to(0.0, r);
+    pb.cubic_to(0.0, r - k, w * 0.5 - k, 0.0, w * 0.5, 0.0);
+    pb.cubic_to(w * 0.5 + k, 0.0, w, r - k, w, r);
+    pb.line_to(w, h);
+    pb.close();
+    pb.finish()
+}
+
+fn apply_device_frame(pm: &mut Pixmap, kind: FrameKind, bg_opt: Option<Color>) -> Result<(), String> {
+    let w = pm.width();
+    let h = pm.height();
+    if w < 32 || h < 32 {
+        return Ok(());
+    }
+    let wf = w as f32;
+    let hf = h as f32;
+    let src = pixmap_to_rgba(pm);
+    let mut framed = Pixmap::new(w, h).ok_or("failed allocating frame surface")?;
+
+    match kind {
+        FrameKind::Mac | FrameKind::Browser => {
+            let radius = 12.0f32.min(wf * 0.08);
+            let bar_h = if kind == FrameKind::Browser {
+                (hf * 0.09).clamp(32.0, 44.0).round()
+            } else {
+                (hf * 0.065).clamp(24.0, 34.0).round()
+            };
+            let chrome_bg = bg_opt.unwrap_or(Color { r: 30, g: 32, b: 38, a: 255 });
+            if let Some(bg_path) = rounded_rect_path(0.0, 0.0, wf, hf, radius) {
+                let mut paint = Paint::default();
+                paint.set_color(to_sk_color(chrome_bg));
+                paint.anti_alias = true;
+                framed.fill_path(&bg_path, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+            // Subtle macOS window control dots
+            let dot_r = (bar_h * 0.16).clamp(3.0, 5.5);
+            let dot_y = bar_h * 0.5;
+            let dot_colors = [
+                Color { r: 239, g: 95, b: 86, a: 220 },
+                Color { r: 245, g: 189, b: 68, a: 220 },
+                Color { r: 96, g: 196, b: 84, a: 220 },
+            ];
+            for (i, dc) in dot_colors.iter().enumerate() {
+                let cx = 16.0 + i as f32 * (dot_r * 3.1);
+                if let Some(dp) = rounded_rect_path(cx - dot_r, dot_y - dot_r, dot_r * 2.0, dot_r * 2.0, dot_r) {
+                    let mut paint = Paint::default();
+                    paint.set_color(to_sk_color(*dc));
+                    paint.anti_alias = true;
+                    framed.fill_path(&dp, &paint, FillRule::Winding, Transform::identity(), None);
+                }
+            }
+            if kind == FrameKind::Browser {
+                let pill_w = (wf * 0.44).max(80.0);
+                let pill_h = (bar_h * 0.52).clamp(14.0, 24.0);
+                let px = (wf - pill_w) * 0.5;
+                let py = (bar_h - pill_h) * 0.5;
+                if let Some(pp) = rounded_rect_path(px, py, pill_w, pill_h, pill_h * 0.5) {
+                    let mut paint = Paint::default();
+                    paint.set_color(to_sk_color(Color { r: 255, g: 255, b: 255, a: 24 }));
+                    paint.anti_alias = true;
+                    framed.fill_path(&pp, &paint, FillRule::Winding, Transform::identity(), None);
+                }
+            }
+            // Fit screenshot cleanly into the viewport below the bar
+            let vp_h = (h as f32 - bar_h).round().max(1.0) as u32;
+            let content_img = image::imageops::resize(&src, w, vp_h, FilterType::Lanczos3);
+            let content_pm = rgba_to_pixmap(&content_img)?;
+            framed.draw_pixmap(0, bar_h as i32, content_pm.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            // Clip outer window rounded corners + crisp 1px rim
+            apply_filter(&mut framed, &Filter::Round(radius))?;
+            if let Some(rim) = rounded_rect_path(0.5, 0.5, wf - 1.0, hf - 1.0, radius) {
+                let mut paint = Paint::default();
+                paint.set_color(to_sk_color(Color { r: 255, g: 255, b: 255, a: 45 }));
+                paint.anti_alias = true;
+                let st = Stroke { width: 1.0, ..Default::default() };
+                framed.stroke_path(&rim, &paint, &st, Transform::identity(), None);
+            }
+        }
+        FrameKind::Phone => {
+            let bezel = (wf.min(hf) * 0.045).clamp(6.0, 14.0);
+            let outer_r = (wf.min(hf) * 0.14).clamp(18.0, 42.0);
+            let inner_r = (outer_r - bezel * 0.7).max(6.0);
+            let chrome_bg = bg_opt.unwrap_or(Color { r: 20, g: 20, b: 24, a: 255 });
+            if let Some(outer) = rounded_rect_path(0.0, 0.0, wf, hf, outer_r) {
+                let mut paint = Paint::default();
+                paint.set_color(to_sk_color(chrome_bg));
+                paint.anti_alias = true;
+                framed.fill_path(&outer, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+            let iw = (wf - bezel * 2.0).round().max(1.0) as u32;
+            let ih = (hf - bezel * 2.0).round().max(1.0) as u32;
+            let inner_img = image::imageops::resize(&src, iw, ih, FilterType::Lanczos3);
+            let mut inner_pm = rgba_to_pixmap(&inner_img)?;
+            apply_filter(&mut inner_pm, &Filter::Round(inner_r))?;
+            framed.draw_pixmap(bezel.round() as i32, bezel.round() as i32, inner_pm.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            // Subtle top dynamic island pill
+            let pill_w = (iw as f32 * 0.28).clamp(28.0, 76.0);
+            let pill_h = (bezel * 1.1).clamp(7.0, 14.0);
+            let px = (wf - pill_w) * 0.5;
+            let py = bezel + (pill_h * 0.65);
+            if let Some(ip) = rounded_rect_path(px, py, pill_w, pill_h, pill_h * 0.5) {
+                let mut paint = Paint::default();
+                paint.set_color(to_sk_color(chrome_bg));
+                paint.anti_alias = true;
+                framed.fill_path(&ip, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+            if let Some(rim) = rounded_rect_path(0.75, 0.75, wf - 1.5, hf - 1.5, outer_r) {
+                let mut paint = Paint::default();
+                paint.set_color(to_sk_color(Color { r: 255, g: 255, b: 255, a: 52 }));
+                paint.anti_alias = true;
+                let st = Stroke { width: 1.5, ..Default::default() };
+                framed.stroke_path(&rim, &paint, &st, Transform::identity(), None);
+            }
+        }
+    }
+
+    *pm = framed;
+    Ok(())
 }
 
 pub fn pixmap_to_rgba(pm: &Pixmap) -> RgbaImage {

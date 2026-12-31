@@ -1,6 +1,6 @@
 # Picta
 
-A **3.7 MB, zero-dependency, pure-Rust 2D typography & image composition engine** with a deterministic **Visual & Aesthetic Oracle** — built for AI coding agents.
+A **3.8 MB, zero-dependency, pure-Rust 2D typography & image composition engine** with a deterministic **Visual & Aesthetic Oracle** — built for AI coding agents.
 
 Image generators excel at lighting and texture, but break Chinese/Latin typography and require re-rolling on every text edit. Picta is the deterministic **typography & finishing layer**: pass a real photograph or clean backdrop, compile a compact indent+pipe DSL into PNG/JPG/WebP in milliseconds, and get a `<200`-token diagnostic JSON so agents self-correct without guessing pixel coordinates.
 
@@ -15,9 +15,11 @@ Image generators excel at lighting and texture, but break Chinese/Latin typograp
 | **ImageMagick CLI** | ~100 MB+ external delegates | Manual pixel math & fragile `-gravity` stack | Silent visual failures |
 | **Headless Chromium** | ~300 MB+ browser runtime | Full CSS (heavy cold start) | Requires vision-model screenshots |
 | **Raw SVG** | Lightweight | No auto-wrap / no Flexbox (blind `x,y` guessing) | Clipping & overlap unseen |
-| **Picta** | **~3.7 MB single binary** | **`taffy` Flexbox + print typography (`serif`, `vertical`, `tracking`, `balance`) + `@auto`** | **Deterministic pixel, WCAG & aesthetic JSON oracle** |
+| **Picta** | **~3.8 MB single binary** | **`taffy` Flexbox + print typography (`serif`, `vertical`, `pangu`, `outline`, `tracking`, `blend`, `rotate`) + `qr` / `seal` + `@auto`** | **Deterministic pixel, WCAG & aesthetic JSON oracle + `--autofix`** |
 
-![Picta Presets Gallery](examples/presets_gallery.png)
+![Picta v0.4 Commercial & Print Poster](examples/v04_poster_showcase.png)
+
+![Picta Explore 4 Directions](examples/v04_explore_sheet.png)
 
 ---
 
@@ -47,17 +49,17 @@ cargo build --release --no-default-features
 
 ### Quick CLI Check
 ```bash
-# Render an editorial poster with strict Visual & Aesthetic Oracle
-picta render examples/editorial_photo_poster.picta -o out.png --strict
+# Render a poster at 2x Retina JPEG with --autofix and --strict Oracle
+picta render examples/v04_poster_showcase.picta -o out.jpg --scale 2 --quality 85 --autofix --strict
 
-# Export one vertical-CJK poster across multiple platform aspect ratios at once
-picta render examples/showcase_vertical_poster.picta -o out.png --presets poster,og,square --strict
+# Export one vertical-CJK poster across multiple platform aspect ratios at once (+ contact sheet)
+picta render examples/showcase_vertical_poster.picta -o out.png --presets poster,og,square --contact-sheet sheet.png --strict
 
-# Read DSL from stdin
-cat examples/demo.picta | picta render - -o demo.png
+# Explore 4 distinct editorial directions from a single photo + title in ~100 ms
+picta explore examples/assets/arch_light.jpg --title "静光与器物" --subtitle "2026秋季器物展 · 京都" -o explore.png
 
-# Dry-run layout & Oracle without writing files
-picta inspect examples/editorial_photo_poster.picta --strict
+# Data-driven batch rendering from CSV or JSONL template variables ({{title}}, {{ep}})
+picta batch cover.picta --data episodes.jsonl --out-dir out/ --pattern "{_index}.jpg" --quality 85 --contact-sheet sheet.png
 
 # Probe a photo for palette, quietest 3x3 @anchor zones, and an editable DSL scaffold
 picta probe examples/assets/arch_light.jpg --scaffold
@@ -83,7 +85,7 @@ cp SKILL.md ~/.claude/skills/picta/SKILL.md
 ```
 
 ### 2. Connect as an MCP Server (Zero-Install Protocol)
-Picta exposes **3 minimal tools** (`render`, `inspect`, `probe`) over synchronous stdio JSON-RPC 2.0:
+Picta exposes **4 minimal tools** (`render`, `inspect`, `probe`, `explore`) over synchronous stdio JSON-RPC 2.0:
 ```json
 {
   "mcpServers": {
@@ -98,8 +100,9 @@ Picta exposes **3 minimal tools** (`render`, `inspect`, `probe`) over synchronou
 
 MCP tool signatures:
 - `probe({ path, base_dir?, scaffold?: true | "auto" | "vertical" | "cinema" })` — deterministic palette + 3×3 quiet zones + optional editable DSL scaffold (0 vision tokens).
-- `inspect({ dsl, base_dir?, preset?, strict? })` — layout boxes + Oracle diagnostics in memory.
-- `render({ dsl, output, debug_output?, base_dir?, preset?, strict? })` — renders PNG/JPG/WebP + returns diagnostic JSON.
+- `explore({ path, title, subtitle?, output, base_dir?, preset?, quality? })` — renders 4 distinct directions into a 2×2 numbered contact sheet and returns all 4 editable DSLs.
+- `inspect({ dsl, base_dir?, preset?, vars?, scale?, autofix?, strict? })` — layout boxes + Oracle diagnostics in memory.
+- `render({ dsl, output, debug_output?, base_dir?, preset?, vars?, scale?, quality?, autofix?, strict? })` — renders PNG/JPG/WebP + returns diagnostic JSON.
 
 ### 3. Copy-Paste Instructions for Any AI / 给 AI 直接复制的说明词
 If your agent does not support Skills or MCP, paste this block into your prompt or project `AGENTS.md` / `CLAUDE.md`:
@@ -128,12 +131,12 @@ canvas poster #d8dce0
 
 ![Picta AI Slop vs Print Typography](examples/v02_human_vs_ai.png)
 
-- **8 Primitives**: `canvas`, `col`, `row`, `rect`, `img`, `text`, plus lightweight vector **`icon`** (30 built-in 24×24 icons + custom SVG `path="M..."`), **`sparkline`** (Catmull-Rom smooth trend curve + gradient fill), and **`bar`**
-- **10 Canvas Presets**: `og` (`1200x630`), `xhs` (`1080x1440`), `bili` (`1920x1080`), `square` (`1080x1080`), `story` (`1080x1920`), `poster` (`900x1200`), `portrait` (`1080x1350`), `wechat` (`900x383`), `banner` (`1500x500`), `a4` (`1240x1754`) — plus arbitrary `WxH` and one-command `--presets` multi-export
+- **10 Primitives**: `canvas`, `col`, `row`, `rect`, `img`, `text`, **`icon`** (30 built-in 24×24 icons + custom SVG `path="M..."`), **`sparkline`**, **`bar`**, pure-Rust scannable **`qr`** (ISO/IEC 18004, square or `dots` style), and traditional vermilion **`seal`** (`baiwen` / `zhuwen`)
+- **10 Canvas Presets & Production Export**: `og`, `xhs`, `bili`, `square`, `story`, `poster`, `portrait`, `wechat`, `banner`, `a4` — plus one-command `--presets`, Retina `--scale 2`, JPEG `--quality`, PNG/JPG/WebP auto-encoding, multi-page `---` decks + `--contact-sheet`, `{{var}}` templates, `picta batch` (CSV/JSONL), `picta explore` (2×2 4-direction sheet), and `--autofix`
 - **Smart Composition**: `taffy` Flexbox + 10 explicit anchors + 5 smart auto-avoidance anchors (`@auto`, `@auto-top/bottom/left/right`) + saliency-aware `img focus=auto` cover cropping
 - **Image-Harmonized Palette**: `palette(dominant|accent|dark|light[, alpha])` pulls cohesive surface & accent tokens directly from the photograph into any color slot
-- **Print Typography & Guarantees**: `vertical` traditional right-to-left CJK columns (with automatic vertical punctuation), `serif` (OS serif / Songti CJK), multi-level `weight`, `tracking` (`px`/`em`), `balance`, inline `**accent**` & `==highlight==`, `color=auto`, `fit`, and `| scrim(auto)`
-- **Visual Polish Filters**: linear gradients `grad(#a,#b,135deg)` + 11 pipe filters (`blur`, `dim`, `tint`, `opacity`, `round`, `grayscale`, `fade`, `glass`, `shadow`, `grain`, `scrim`)
+- **Print Typography & Blending**: automatic **Pangu CJK-Latin micro-spacing** (opt-out `raw`), `vertical` right-to-left CJK columns, `serif`, multi-level `weight`, `tracking`, `balance`, hollow/stroked `outline` / `stroke`, `blend=multiply|screen|overlay|soft-light`, `rotate=<deg>`, inline `**accent**` & `==highlight==`, `color=auto`, `fit`, and `| scrim(auto)`
+- **Darkroom, Mask & Device Filters**: linear gradients `grad(#a,#b,135deg)` + 18 pipe filters (`blur`, `dim`, `tint`, `opacity`, `round`, `grayscale`, `fade`, `glass`, `shadow`, `grain`, `duotone`, `vignette`, `contrast`, `saturate`, `warmth`, `mask(circle|arch|pill)`, `frame(mac|browser|phone)`, `scrim`)
 - **Reference Scaffold (`probe --scaffold`)**: deterministically infers palette, background style, and layout archetype (`auto`, `vertical`, `cinema`) into an editable Picta DSL skeleton
 
 ---

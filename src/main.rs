@@ -5,8 +5,11 @@ mod layout;
 mod mcp;
 mod oracle;
 mod probe;
+mod qr;
 mod render;
+mod workflow;
 
+use std::collections::HashMap;
 use std::env;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -14,6 +17,7 @@ use std::process;
 
 use font::FontCtx;
 use oracle::Report;
+use tiny_skia::Pixmap;
 
 pub struct RunOptions<'a> {
     pub output: Option<&'a Path>,
@@ -21,6 +25,26 @@ pub struct RunOptions<'a> {
     pub include_nodes: bool,
     pub strict: bool,
     pub size_override: Option<(u32, u32)>,
+    pub scale: f32,
+    pub quality: u8,
+    pub autofix: bool,
+    pub vars: Option<&'a HashMap<String, String>>,
+}
+
+impl Default for RunOptions<'_> {
+    fn default() -> Self {
+        Self {
+            output: None,
+            debug: None,
+            include_nodes: false,
+            strict: false,
+            size_override: None,
+            scale: 1.0,
+            quality: 90,
+            autofix: false,
+            vars: None,
+        }
+    }
 }
 
 pub fn execute_dsl(
@@ -29,36 +53,83 @@ pub fn execute_dsl(
     font_ctx: &mut FontCtx,
     opts: RunOptions<'_>,
 ) -> Result<Report, String> {
-    let expanded = probe::resolve_palette_tokens(src, base_dir)?;
+    execute_dsl_pixmap(src, base_dir, font_ctx, opts).map(|(r, _)| r)
+}
+
+pub fn execute_dsl_pixmap(
+    src: &str,
+    base_dir: &Path,
+    font_ctx: &mut FontCtx,
+    opts: RunOptions<'_>,
+) -> Result<(Report, Pixmap), String> {
+    let empty_vars = HashMap::new();
+    let vars = opts.vars.unwrap_or(&empty_vars);
+    let pages = workflow::preprocess_pages(src, vars)?;
+    let page_src = &pages[0];
+    execute_single_page_pixmap(page_src, base_dir, font_ctx, &opts)
+}
+
+pub fn execute_single_page_pixmap(
+    page_src: &str,
+    base_dir: &Path,
+    font_ctx: &mut FontCtx,
+    opts: &RunOptions<'_>,
+) -> Result<(Report, Pixmap), String> {
+    let expanded = probe::resolve_palette_tokens(page_src, base_dir)?;
     let mut doc = dsl::parse(&expanded)?;
     if let Some((w, h)) = opts.size_override {
         doc.width = w;
         doc.height = h;
     }
-    let resolved = layout::solve(&doc, font_ctx, base_dir)?;
-    let out = render::render(&doc, &resolved, font_ctx, base_dir)?;
+    let scale = opts.scale.clamp(0.25, 4.0);
+    doc.scale_by(scale);
+
+    let mut all_fixes: Vec<String> = Vec::new();
+    let max_passes = if opts.autofix { 3 } else { 1 };
+    let mut resolved = Vec::new();
+    let mut out_pm: Option<Pixmap> = None;
+    let mut report: Option<Report> = None;
+
+    for pass in 0..max_passes {
+        resolved = layout::solve(&doc, font_ctx, base_dir)?;
+        let out = render::render(&doc, &resolved, font_ctx, base_dir)?;
+        let rep = oracle::inspect(
+            &out.pixmap,
+            &resolved,
+            &out.text_samples,
+            font_ctx,
+            opts.output.map(|p| p.display().to_string()),
+            opts.debug.map(|p| p.display().to_string()),
+            opts.include_nodes,
+            opts.strict,
+        );
+        out_pm = Some(out.pixmap);
+        if opts.autofix && pass + 1 < max_passes && !rep.diagnostics.is_empty() {
+            let fixes = workflow::apply_autofix(&mut doc, &rep);
+            if !fixes.is_empty() {
+                all_fixes.extend(fixes);
+                continue;
+            }
+        }
+        report = Some(rep);
+        break;
+    }
+
+    let pixmap = out_pm.expect("render executed at least once");
+    let mut report = report.expect("oracle executed at least once");
+    if !all_fixes.is_empty() {
+        report.autofixes = Some(all_fixes);
+    }
 
     if let Some(p) = opts.output {
-        render::save_pixmap(&out.pixmap, p)?;
+        render::save_pixmap_with_quality(&pixmap, p, opts.quality)?;
     }
-
-    let report = oracle::inspect(
-        &out.pixmap,
-        &resolved,
-        &out.text_samples,
-        font_ctx,
-        opts.output.map(|p| p.display().to_string()),
-        opts.debug.map(|p| p.display().to_string()),
-        opts.include_nodes,
-        opts.strict,
-    );
-
     if let Some(dp) = opts.debug {
-        let dbg_pm = render::render_debug_overlay(&out.pixmap, &resolved, &report.diagnostics, font_ctx);
-        render::save_pixmap(&dbg_pm, dp)?;
+        let dbg_pm = render::render_debug_overlay(&pixmap, &resolved, &report.diagnostics, font_ctx);
+        render::save_pixmap_with_quality(&dbg_pm, dp, opts.quality)?;
     }
 
-    Ok(report)
+    Ok((report, pixmap))
 }
 
 fn read_input(path: &str) -> Result<(String, PathBuf), String> {
@@ -84,11 +155,13 @@ fn read_input(path: &str) -> Result<(String, PathBuf), String> {
 
 fn print_help() {
     eprintln!(
-        "picta {} — zero-dependency 2D engine for AI agents\n\n\
+        "picta {} — zero-dependency 2D typography & composition engine for AI agents\n\n\
          USAGE:\n  \
-           picta render <spec.picta|-> -o <out.png> [--debug <dbg.png>] [--presets og,xhs,square] [--strict]\n  \
-           picta inspect <spec.picta|-> [--preset og] [--strict]\n  \
+           picta render <spec.picta|-> -o <out.png|.jpg|.webp> [--presets og,xhs] [--var k=v] [--scale 2] [--quality 85] [--autofix] [--contact-sheet <sheet.png>] [--debug <dbg.png>] [--strict]\n  \
+           picta inspect <spec.picta|-> [--preset og] [--var k=v] [--scale 2] [--autofix] [--strict]\n  \
            picta probe <image> [--scaffold[=auto|vertical|cinema]]\n  \
+           picta batch <template.picta> --data <rows.jsonl|csv> --out-dir <dir> [--pattern \"{{_index}}.png\"] [--preset og] [--scale 1] [--quality 90] [--autofix] [--contact-sheet <sheet.png>] [--strict]\n  \
+           picta explore <image> --title \"...\" [--subtitle \"...\"] -o <sheet.png> [--preset poster] [--quality 90]\n  \
            picta mcp\n",
         env!("CARGO_PKG_VERSION")
     );
@@ -106,8 +179,12 @@ fn main() {
         "render" => run_render(&args[1..], &mut font_ctx),
         "inspect" => run_inspect(&args[1..], &mut font_ctx),
         "probe" => run_probe(&args[1..]),
+        "batch" => run_batch(&args[1..], &mut font_ctx),
+        "explore" => run_explore(&args[1..], &mut font_ctx),
         "mcp" => mcp::serve_stdio(&mut font_ctx),
-        other => Err(format!("unknown subcommand '{other}' (expected: render, inspect, probe, mcp)")),
+        other => Err(format!(
+            "unknown subcommand '{other}' (expected: render, inspect, probe, batch, explore, mcp)"
+        )),
     };
 
     if let Err(e) = res {
@@ -116,11 +193,27 @@ fn main() {
     }
 }
 
+fn parse_var_kv(raw: &str) -> Result<(String, String), String> {
+    let (k, v) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("invalid --var '{raw}' (expected key=value)"))?;
+    let key = k.trim();
+    if key.is_empty() {
+        return Err("empty variable name in --var".into());
+    }
+    Ok((key.to_string(), v.to_string()))
+}
+
 fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
     let mut input: Option<&str> = None;
     let mut output: Option<PathBuf> = None;
     let mut debug: Option<PathBuf> = None;
+    let mut contact_sheet: Option<PathBuf> = None;
     let mut presets: Vec<String> = Vec::new();
+    let mut vars: HashMap<String, String> = HashMap::new();
+    let mut scale = 1.0f32;
+    let mut quality = 90u8;
+    let mut autofix = false;
     let mut strict = false;
 
     let mut i = 0;
@@ -134,6 +227,12 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
                 i += 1;
                 debug = Some(PathBuf::from(args.get(i).ok_or("missing path after --debug")?));
             }
+            "--contact-sheet" => {
+                i += 1;
+                contact_sheet = Some(PathBuf::from(
+                    args.get(i).ok_or("missing path after --contact-sheet")?,
+                ));
+            }
             "--preset" | "--presets" => {
                 i += 1;
                 let raw = args.get(i).ok_or("missing preset list after --presets")?;
@@ -141,6 +240,22 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
                     presets.push(p.to_string());
                 }
             }
+            "--var" => {
+                i += 1;
+                let (k, v) = parse_var_kv(args.get(i).ok_or("missing key=value after --var")?)?;
+                vars.insert(k, v);
+            }
+            "--scale" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing number after --scale")?;
+                scale = v.parse::<f32>().map_err(|_| format!("invalid --scale '{v}'"))?;
+            }
+            "--quality" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing number after --quality")?;
+                quality = v.parse::<u8>().map_err(|_| format!("invalid --quality '{v}'"))?;
+            }
+            "--autofix" => autofix = true,
             "--strict" => strict = true,
             s if s.starts_with('-') && s != "-" => return Err(format!("unknown flag '{s}'")),
             s => {
@@ -156,22 +271,75 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
     let input_path = input.ok_or("missing input DSL file (or '-' for stdin)")?;
     let out_path = output.ok_or("missing required -o <output> path")?;
     let (src, base_dir) = read_input(input_path)?;
+    let pages = workflow::preprocess_pages(&src, &vars)?;
+
+    // Multi-page carousel / deck document
+    if pages.len() > 1 {
+        let size_override = presets.first().map(|p| dsl::parse_size_or_preset(p)).transpose()?;
+        let mut page_reports = Vec::with_capacity(pages.len());
+        let mut tiles: Vec<(String, Pixmap)> = Vec::with_capacity(pages.len());
+        let mut overall = "ok";
+        for (idx, page_src) in pages.iter().enumerate() {
+            let tag = format!("{:02}", idx + 1);
+            let p_out = expand_indexed_path(&out_path, "{page}", &tag);
+            let p_dbg = debug.as_ref().map(|d| expand_indexed_path(d, "{page}", &tag));
+            let opts = RunOptions {
+                output: Some(&p_out),
+                debug: p_dbg.as_deref(),
+                include_nodes: false,
+                strict,
+                size_override,
+                scale,
+                quality,
+                autofix,
+                vars: Some(&vars),
+            };
+            let (rep, pm) = execute_single_page_pixmap(page_src, &base_dir, font_ctx, &opts)?;
+            if rep.status == "error" {
+                overall = "error";
+            } else if rep.status == "warning" && overall == "ok" {
+                overall = "warning";
+            }
+            tiles.push((format!("Page {tag}"), pm));
+            page_reports.push(serde_json::json!({ "page": idx + 1, "report": rep }));
+        }
+        let sheet_str = if let Some(sp) = &contact_sheet {
+            let sheet = workflow::compose_contact_sheet(&tiles, "Contact Sheet", font_ctx)?;
+            render::save_pixmap_with_quality(&sheet, sp, quality)?;
+            Some(sp.display().to_string())
+        } else {
+            None
+        };
+        let mut resp = serde_json::json!({
+            "status": overall,
+            "pages": page_reports,
+        });
+        if let Some(s) = sheet_str {
+            resp["contact_sheet"] = serde_json::Value::String(s);
+        }
+        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+        return Ok(());
+    }
 
     if presets.len() <= 1 {
         let size_override = match presets.first() {
             Some(p) => Some(dsl::parse_size_or_preset(p)?),
             None => None,
         };
-        let report = execute_dsl(
-            &src,
+        let (report, _) = execute_single_page_pixmap(
+            &pages[0],
             &base_dir,
             font_ctx,
-            RunOptions {
+            &RunOptions {
                 output: Some(&out_path),
                 debug: debug.as_deref(),
                 include_nodes: false,
                 strict,
                 size_override,
+                scale,
+                quality,
+                autofix,
+                vars: Some(&vars),
             },
         )?;
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -179,21 +347,26 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
     }
 
     let mut exports = Vec::with_capacity(presets.len());
+    let mut tiles: Vec<(String, Pixmap)> = Vec::with_capacity(presets.len());
     let mut overall = "ok";
     for preset in &presets {
         let dims = dsl::parse_size_or_preset(preset)?;
         let p_out = expand_preset_path(&out_path, preset);
         let p_dbg = debug.as_ref().map(|d| expand_preset_path(d, preset));
-        let report = execute_dsl(
-            &src,
+        let (report, pm) = execute_single_page_pixmap(
+            &pages[0],
             &base_dir,
             font_ctx,
-            RunOptions {
+            &RunOptions {
                 output: Some(&p_out),
                 debug: p_dbg.as_deref(),
                 include_nodes: false,
                 strict,
                 size_override: Some(dims),
+                scale,
+                quality,
+                autofix,
+                vars: Some(&vars),
             },
         )?;
         if report.status == "error" {
@@ -201,48 +374,74 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
         } else if report.status == "warning" && overall == "ok" {
             overall = "warning";
         }
+        tiles.push((format!("{preset} ({}x{})", dims.0, dims.1), pm));
         exports.push(serde_json::json!({
             "preset": preset,
             "report": report,
         }));
     }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "status": overall,
-            "exports": exports,
-        }))
-        .unwrap()
-    );
+    let sheet_str = if let Some(sp) = &contact_sheet {
+        let sheet = workflow::compose_contact_sheet(&tiles, "Multi-Preset Contact Sheet", font_ctx)?;
+        render::save_pixmap_with_quality(&sheet, sp, quality)?;
+        Some(sp.display().to_string())
+    } else {
+        None
+    };
+    let mut resp = serde_json::json!({
+        "status": overall,
+        "exports": exports,
+    });
+    if let Some(s) = sheet_str {
+        resp["contact_sheet"] = serde_json::Value::String(s);
+    }
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
     Ok(())
 }
 
-fn expand_preset_path(base: &Path, preset: &str) -> PathBuf {
-    let safe = preset.replace([':', '/'], "x");
+fn expand_indexed_path(base: &Path, token: &str, value: &str) -> PathBuf {
     let raw = base.to_string_lossy();
-    if raw.contains("{preset}") {
-        return PathBuf::from(raw.replace("{preset}", &safe));
+    if raw.contains(token) {
+        return PathBuf::from(raw.replace(token, value));
     }
     let stem = base.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
     let ext = base.extension().and_then(|s| s.to_str()).unwrap_or("png");
-    let file_name = format!("{stem}_{safe}.{ext}");
+    let file_name = format!("{stem}_{value}.{ext}");
     match base.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.join(file_name),
         _ => PathBuf::from(file_name),
     }
 }
 
+fn expand_preset_path(base: &Path, preset: &str) -> PathBuf {
+    let safe = preset.replace([':', '/'], "x");
+    expand_indexed_path(base, "{preset}", &safe)
+}
+
 fn run_inspect(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
     let mut input: Option<&str> = None;
     let mut preset: Option<&str> = None;
+    let mut vars: HashMap<String, String> = HashMap::new();
+    let mut scale = 1.0f32;
+    let mut autofix = false;
     let mut strict = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--strict" => strict = true,
+            "--autofix" => autofix = true,
             "--preset" => {
                 i += 1;
                 preset = Some(args.get(i).map(String::as_str).ok_or("missing preset after --preset")?);
+            }
+            "--var" => {
+                i += 1;
+                let (k, v) = parse_var_kv(args.get(i).ok_or("missing key=value after --var")?)?;
+                vars.insert(k, v);
+            }
+            "--scale" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing number after --scale")?;
+                scale = v.parse::<f32>().map_err(|_| format!("invalid --scale '{v}'"))?;
             }
             s if s.starts_with('-') && s != "-" => return Err(format!("unknown flag '{s}'")),
             s => {
@@ -268,11 +467,254 @@ fn run_inspect(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
             include_nodes: true,
             strict,
             size_override,
+            scale,
+            quality: 90,
+            autofix,
+            vars: Some(&vars),
         },
     )?;
 
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
     Ok(())
+}
+
+fn run_batch(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
+    let mut template_path: Option<&str> = None;
+    let mut data_path: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut pattern = "{_index}.png".to_string();
+    let mut contact_sheet: Option<PathBuf> = None;
+    let mut preset: Option<&str> = None;
+    let mut scale = 1.0f32;
+    let mut quality = 90u8;
+    let mut autofix = false;
+    let mut strict = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data" => {
+                i += 1;
+                data_path = Some(PathBuf::from(args.get(i).ok_or("missing path after --data")?));
+            }
+            "--out-dir" | "-o" => {
+                i += 1;
+                out_dir = Some(PathBuf::from(args.get(i).ok_or("missing dir after --out-dir")?));
+            }
+            "--pattern" => {
+                i += 1;
+                pattern = args.get(i).ok_or("missing pattern after --pattern")?.clone();
+            }
+            "--contact-sheet" => {
+                i += 1;
+                contact_sheet = Some(PathBuf::from(
+                    args.get(i).ok_or("missing path after --contact-sheet")?,
+                ));
+            }
+            "--preset" => {
+                i += 1;
+                preset = Some(args.get(i).map(String::as_str).ok_or("missing preset after --preset")?);
+            }
+            "--scale" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing number after --scale")?;
+                scale = v.parse::<f32>().map_err(|_| format!("invalid --scale '{v}'"))?;
+            }
+            "--quality" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing number after --quality")?;
+                quality = v.parse::<u8>().map_err(|_| format!("invalid --quality '{v}'"))?;
+            }
+            "--autofix" => autofix = true,
+            "--strict" => strict = true,
+            s if s.starts_with('-') => return Err(format!("unknown flag '{s}'")),
+            s => {
+                if template_path.is_some() {
+                    return Err(format!("unexpected argument '{s}'"));
+                }
+                template_path = Some(s);
+            }
+        }
+        i += 1;
+    }
+
+    let tpl = template_path.ok_or("missing template .picta path for batch")?;
+    let data = data_path.ok_or("missing --data <rows.jsonl|csv> for batch")?;
+    let out_dir = out_dir.ok_or("missing --out-dir <dir> for batch")?;
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("failed creating out-dir '{}': {e}", out_dir.display()))?;
+
+    let (src, base_dir) = read_input(tpl)?;
+    let rows = workflow::load_data_rows(&data)?;
+    let size_override = preset.map(dsl::parse_size_or_preset).transpose()?;
+
+    let mut results = Vec::with_capacity(rows.len());
+    let mut tiles: Vec<(String, Pixmap)> = Vec::new();
+    let mut overall = "ok";
+
+    for (idx, mut row) in rows.into_iter().enumerate() {
+        let index_str = format!("{:02}", idx + 1);
+        row.entry("_index".into()).or_insert_with(|| index_str.clone());
+        row.entry("_row".into()).or_insert_with(|| (idx + 1).to_string());
+
+        let mut fname = pattern.clone();
+        for (k, v) in &row {
+            let safe: String = v
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .take(40)
+                .collect();
+            fname = fname.replace(&format!("{{{k}}}"), &safe);
+        }
+        let out_file = out_dir.join(fname);
+        let (rep, pm) = execute_dsl_pixmap(
+            &src,
+            &base_dir,
+            font_ctx,
+            RunOptions {
+                output: Some(&out_file),
+                debug: None,
+                include_nodes: false,
+                strict,
+                size_override,
+                scale,
+                quality,
+                autofix,
+                vars: Some(&row),
+            },
+        )?;
+        if rep.status == "error" {
+            overall = "error";
+        } else if rep.status == "warning" && overall == "ok" {
+            overall = "warning";
+        }
+        if contact_sheet.is_some() {
+            tiles.push((format!("#{index_str}"), pm));
+        }
+        results.push(serde_json::json!({
+            "index": idx + 1,
+            "output": out_file.display().to_string(),
+            "status": rep.status,
+            "diagnostics": rep.diagnostics,
+        }));
+    }
+
+    let mut resp = serde_json::json!({
+        "status": overall,
+        "count": results.len(),
+        "items": results,
+    });
+    if let Some(sp) = &contact_sheet {
+        if !tiles.is_empty() {
+            let sheet = workflow::compose_contact_sheet(&tiles, "Batch Contact Sheet", font_ctx)?;
+            render::save_pixmap_with_quality(&sheet, sp, quality)?;
+            resp["contact_sheet"] = serde_json::Value::String(sp.display().to_string());
+        }
+    }
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+    Ok(())
+}
+
+fn run_explore(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
+    let mut img_path: Option<&str> = None;
+    let mut title = "静光器物".to_string();
+    let mut subtitle = String::new();
+    let mut output: Option<PathBuf> = None;
+    let mut preset: Option<&str> = None;
+    let mut quality = 90u8;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--title" => {
+                i += 1;
+                title = args.get(i).ok_or("missing text after --title")?.clone();
+            }
+            "--subtitle" => {
+                i += 1;
+                subtitle = args.get(i).ok_or("missing text after --subtitle")?.clone();
+            }
+            "-o" | "--output" => {
+                i += 1;
+                output = Some(PathBuf::from(args.get(i).ok_or("missing path after -o")?));
+            }
+            "--preset" => {
+                i += 1;
+                preset = Some(args.get(i).map(String::as_str).ok_or("missing preset after --preset")?);
+            }
+            "--quality" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing number after --quality")?;
+                quality = v.parse::<u8>().map_err(|_| format!("invalid --quality '{v}'"))?;
+            }
+            s if s.starts_with('-') => return Err(format!("unknown flag '{s}'")),
+            s => {
+                if img_path.is_some() {
+                    return Err(format!("unexpected argument '{s}'"));
+                }
+                img_path = Some(s);
+            }
+        }
+        i += 1;
+    }
+
+    let img = img_path.ok_or("missing image path for explore")?;
+    let out_path = output.ok_or("missing -o <sheet.png> for explore")?;
+    let size_override = preset.map(dsl::parse_size_or_preset).transpose()?;
+
+    let resp = execute_explore(
+        Path::new(img),
+        &title,
+        &subtitle,
+        &out_path,
+        size_override,
+        quality,
+        font_ctx,
+    )?;
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+    Ok(())
+}
+
+pub fn execute_explore(
+    img_path: &Path,
+    title: &str,
+    subtitle: &str,
+    out_path: &Path,
+    size_override: Option<(u32, u32)>,
+    quality: u8,
+    font_ctx: &mut FontCtx,
+) -> Result<serde_json::Value, String> {
+    let variants = workflow::build_explore_variants(img_path, title, subtitle, size_override)?;
+    let mut tiles = Vec::with_capacity(variants.len());
+    let mut json_variants = Vec::with_capacity(variants.len());
+
+    for (label, dsl_src) in variants {
+        let (rep, pm) = execute_dsl_pixmap(
+            &dsl_src,
+            Path::new("."),
+            font_ctx,
+            RunOptions {
+                autofix: true,
+                ..RunOptions::default()
+            },
+        )?;
+        tiles.push((label.clone(), pm));
+        json_variants.push(serde_json::json!({
+            "label": label,
+            "status": rep.status,
+            "diagnostics": rep.diagnostics,
+            "dsl": dsl_src,
+        }));
+    }
+
+    let sheet = workflow::compose_contact_sheet(&tiles, "Picta Explore — 4 Directions", font_ctx)?;
+    render::save_pixmap_with_quality(&sheet, out_path, quality)?;
+
+    Ok(serde_json::json!({
+        "status": "ok",
+        "contact_sheet": out_path.display().to_string(),
+        "variants": json_variants,
+    }))
 }
 
 fn run_probe(args: &[String]) -> Result<(), String> {
@@ -319,7 +761,7 @@ canvas 800x420 #0f172a
             dsl,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: true, strict: false, size_override: None },
+            RunOptions { include_nodes: true, ..RunOptions::default() },
         )
         .expect("render ok");
         assert_eq!(rep.status, "ok", "unexpected diagnostics: {:?}", rep.diagnostics);
@@ -340,7 +782,7 @@ canvas 300x160 #f8fafc
             dsl,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: false, strict: false, size_override: None },
+            RunOptions::default(),
         )
         .expect("render ok");
         let rules: Vec<&str> = rep.diagnostics.iter().map(|d| d.rule).collect();
@@ -357,7 +799,7 @@ canvas 300x160 #f8fafc
             dsl,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: false, strict: false, size_override: None },
+            RunOptions::default(),
         )
         .expect("render ok");
         assert_eq!(rep.status, "error");
@@ -373,7 +815,7 @@ canvas 300x160 #f8fafc
 
         let list = mcp::handle_request(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}), &mut fc)
             .expect("list response");
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 3);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 4);
 
         let call = mcp::handle_request(
             &json!({
@@ -414,7 +856,7 @@ canvas 300x160 #f8fafc
             &dsl,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: false, strict: false, size_override: None },
+            RunOptions::default(),
         )
         .expect("render with img & filters");
         let _ = std::fs::remove_file(&tmp);
@@ -429,7 +871,7 @@ canvas 300x160 #f8fafc
             ok_dsl,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: false, strict: false, size_override: None },
+            RunOptions::default(),
         )
         .expect("fallback render ok");
         assert_eq!(ok_rep.status, "ok", "unexpected: {:?}", ok_rep.diagnostics);
@@ -439,7 +881,7 @@ canvas 300x160 #f8fafc
             cjk_dsl,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: false, strict: false, size_override: None },
+            RunOptions::default(),
         )
         .expect("missing glyph check ok");
         assert_eq!(bad_rep.status, "error");
@@ -469,7 +911,7 @@ canvas 900x400 #0f172a
             dsl,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: true, strict: false, size_override: None },
+            RunOptions { include_nodes: true, ..RunOptions::default() },
         )
         .expect("grid render ok");
         assert_eq!(rep.status, "ok", "unexpected diagnostics: {:?}", rep.diagnostics);
@@ -513,7 +955,7 @@ canvas 600x360 #f8fafc
             dsl,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: true, strict: false, size_override: None },
+            RunOptions { include_nodes: true, ..RunOptions::default() },
         )
         .expect("constraint guarantees render ok");
         assert_eq!(rep.status, "ok", "unexpected diagnostics: {:?}", rep.diagnostics);
@@ -577,7 +1019,7 @@ canvas 600x360 #f8fafc
             &dsl,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: true, strict: false, size_override: None },
+            RunOptions { include_nodes: true, ..RunOptions::default() },
         )
         .expect("auto anchor render ok");
         let _ = std::fs::remove_file(&tmp);
@@ -624,14 +1066,14 @@ canvas 600x260 #0f172a
             unbalanced,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: true, strict: false, size_override: None },
+            RunOptions { include_nodes: true, ..RunOptions::default() },
         )
         .unwrap();
         let rep_b = execute_dsl(
             balanced,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: true, strict: false, size_override: None },
+            RunOptions { include_nodes: true, ..RunOptions::default() },
         )
         .unwrap();
 
@@ -664,14 +1106,14 @@ canvas 600x260 #0f172a
             &dsl,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: false, strict: false, size_override: None },
+            RunOptions::default(),
         )
         .unwrap();
         let strict = execute_dsl(
             &dsl,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: false, strict: true, size_override: None },
+            RunOptions { strict: true, ..RunOptions::default() },
         )
         .unwrap();
         let _ = std::fs::remove_file(&tmp);
@@ -694,7 +1136,7 @@ canvas 320x180 #f8fafc
             quant_dsl,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: false, strict: false, size_override: None },
+            RunOptions::default(),
         )
         .unwrap();
         let contrast = qrep.diagnostics.iter().find(|d| d.rule == "text_contrast").unwrap();
@@ -717,7 +1159,7 @@ canvas 800x460 grad(#0f172a, #1e1b4b, 135deg)
             dsl,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: true, strict: true, size_override: None },
+            RunOptions { include_nodes: true, strict: true, ..RunOptions::default() },
         )
         .expect("polish render ok");
         assert_eq!(rep.status, "ok", "expected strict pass, got: {:?}", rep.diagnostics);
@@ -740,7 +1182,7 @@ canvas 800x400 #0f172a
             dsl,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: false, strict: true, size_override: None },
+            RunOptions { strict: true, ..RunOptions::default() },
         )
         .unwrap();
         assert_eq!(rep.status, "ok", "unexpected false clipping: {:?}", rep.diagnostics);
@@ -768,7 +1210,7 @@ canvas 1000x500 #0f172a
             dsl,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: true, strict: false, size_override: None },
+            RunOptions { include_nodes: true, ..RunOptions::default() },
         )
         .unwrap();
         assert_eq!(rep.status, "ok", "diags: {:?}", rep.diagnostics);
@@ -791,7 +1233,7 @@ canvas 800x400 #1c1917
             dsl,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: true, strict: true, size_override: None },
+            RunOptions { include_nodes: true, strict: true, ..RunOptions::default() },
         )
         .unwrap();
         assert_eq!(rep.status, "ok", "diags: {:?}", rep.diagnostics);
@@ -812,6 +1254,7 @@ canvas 800x400 #1c1917
             accent: None,
             balance: false,
             vertical: false,
+            pangu: true,
         };
         let s1 = fc.shape_styled("留白之处\n器物自生", st, Some(440.0)).unwrap();
         let s2 = fc.shape_styled("留白之处\n器物自生", st, Some(s1.width)).unwrap();
@@ -843,7 +1286,7 @@ canvas 800x400 #1c1917
             &dsl,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: false, strict: false, size_override: None },
+            RunOptions::default(),
         )
         .expect("render with palette ok");
         let _ = std::fs::remove_file(&tmp);
@@ -871,14 +1314,14 @@ canvas 500x300 #0f172a
             sloppy,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: false, strict: false, size_override: None },
+            RunOptions::default(),
         )
         .unwrap();
         let strict = execute_dsl(
             sloppy,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: false, strict: true, size_override: None },
+            RunOptions { strict: true, ..RunOptions::default() },
         )
         .unwrap();
 
@@ -921,7 +1364,7 @@ canvas 900x480 #f4f1ea
             dsl,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: true, strict: true, size_override: None },
+            RunOptions { include_nodes: true, strict: true, ..RunOptions::default() },
         )
         .expect("infographic render ok");
         assert_eq!(rep.status, "ok", "diags: {:?}", rep.diagnostics);
@@ -953,7 +1396,7 @@ canvas 900x480 #f4f1ea
             &p_dsl,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: false, strict: false, size_override: None },
+            RunOptions::default(),
         )
         .expect("photo scaffold must compile and render");
         let _ = std::fs::remove_file(&tmp_photo);
@@ -975,7 +1418,7 @@ canvas 900x480 #f4f1ea
             &g_dsl,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: false, strict: false, size_override: None },
+            RunOptions::default(),
         )
         .expect("graphic scaffold must compile and render");
         let _ = std::fs::remove_file(&tmp_gfx);
@@ -994,7 +1437,7 @@ canvas poster #d8dce0
             dsl,
             Path::new("."),
             &mut fc,
-            RunOptions { output: None, debug: None, include_nodes: true, strict: true, size_override: None },
+            RunOptions { include_nodes: true, strict: true, ..RunOptions::default() },
         )
         .expect("vertical render ok");
         assert_eq!(rep.size, [900, 1200]);
@@ -1010,11 +1453,8 @@ canvas poster #d8dce0
                 Path::new("."),
                 &mut fc,
                 RunOptions {
-                    output: None,
-                    debug: None,
-                    include_nodes: false,
-                    strict: false,
                     size_override: Some(dims),
+                    ..RunOptions::default()
                 },
             )
             .expect("preset override ok");
@@ -1038,11 +1478,179 @@ canvas poster #d8dce0
                 &dsl_out,
                 Path::new("."),
                 &mut fc,
-                RunOptions { output: None, debug: None, include_nodes: false, strict: false, size_override: None },
+                RunOptions::default(),
             )
             .expect("styled scaffold must compile and render");
             assert_eq!(exec.status, "ok", "style={style} diags: {:?}", exec.diagnostics);
         }
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn qr_encoder_and_seal_render_cleanly() {
+        let m = qr::encode("https://github.com/90574/picta").expect("qr encode ok");
+        assert!(m.size >= 25 && (m.size - 17) % 4 == 0);
+        // Top-left finder outer 7x7 corner & center must be dark
+        assert!(m.get(0, 0) && m.get(6, 0) && m.get(0, 6) && m.get(3, 3));
+        assert!(!m.get(1, 1) && !m.get(5, 5));
+        // Alternating timing pattern on row 6
+        assert!(m.get(8, 6) && !m.get(9, 6) && m.get(10, 6));
+
+        let dsl = r#"
+canvas 800x480 #f4f1ea
+  col @left margin=48 w=420 gap=14
+    text "静光器物展" size=52 serif light color=#18181b
+    text "扫码查看展览导览与预约信息" size=16 weight=light color=#57534e
+  row @bottom-right margin=48 gap=20 align=end
+    seal "静光器物" size=52 baiwen
+    seal "甲辰" size=44 zhuwen color=#9a3412
+    qr "https://github.com/90574/picta" size=120 color=#18181b bg=#ffffff r=8 dots quiet=2
+"#;
+        let mut fc = FontCtx::new();
+        let rep = execute_dsl(dsl, Path::new("."), &mut fc, RunOptions { include_nodes: true, strict: true, ..RunOptions::default() })
+            .expect("qr + seal render ok");
+        assert_eq!(rep.status, "ok", "diags: {:?}", rep.diagnostics);
+        let kinds: Vec<&str> = rep.nodes.unwrap().into_iter().map(|n| n.kind).collect();
+        assert!(kinds.contains(&"qr"));
+        assert!(kinds.contains(&"seal"));
+    }
+
+    #[test]
+    fn pangu_spacing_outline_blend_rotate_and_darkroom_filters() {
+        let tmp = env::temp_dir().join("picta_test_v04_darkroom.png");
+        let mut img = image::RgbaImage::new(240, 160);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgba([((x * 2) % 255) as u8, ((y * 2) % 255) as u8, 160, 255]);
+        }
+        img.save(&tmp).expect("save fixture");
+
+        let dsl = format!(
+            r#"
+canvas 900x520 #141923
+  img "{p}" fit=cover | duotone(#141923, #e6dccb) | contrast(1.1) | saturate(1.1) | warmth(0.15) | vignette(0.45)
+  text "中文2026测试" id=pangu_on @top-left margin=36 size=32 color=#f7f4ee
+  text "中文2026测试" id=pangu_off @top-left margin=92,36 size=32 raw color=#f7f4ee
+  text "HOLLOW" @center size=84 bold outline=#f7f4ee:2 blend=screen
+  text "SIDE  LABEL" @right margin=32 size=12 weight=medium tracking=3 rotate=90 color=auto
+  img "{p}" @bottom-left margin=32 w=110 h=140 fit=cover | mask(arch)
+  img "{p}" @bottom-right margin=32 w=200 h=130 fit=cover | frame(mac)
+"#,
+            p = tmp.display()
+        );
+        let mut fc = FontCtx::new();
+        let rep = execute_dsl(&dsl, Path::new("."), &mut fc, RunOptions { include_nodes: true, ..RunOptions::default() })
+            .expect("v0.4 filters render ok");
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(rep.status, "ok", "diags: {:?}", rep.diagnostics);
+        let nodes = rep.nodes.unwrap();
+        let on = nodes.iter().find(|n| n.id == "pangu_on").unwrap();
+        let off = nodes.iter().find(|n| n.id == "pangu_off").unwrap();
+        assert!(on.w > off.w + 6, "Pangu spacing should widen mixed CJK+digit text: on={} off={}", on.w, off.w);
+    }
+
+    #[test]
+    fn scale_and_multiformat_export_jpg_webp() {
+        let dsl = "canvas 400x240 #1c1917\n  text \"Retina 2x Export\" @center size=28 serif light color=#f7f4ee\n";
+        let mut fc = FontCtx::new();
+        let jpg_path = env::temp_dir().join("picta_test_out_2x.jpg");
+        let webp_path = env::temp_dir().join("picta_test_out_1x.webp");
+
+        let rep_2x = execute_dsl(
+            dsl,
+            Path::new("."),
+            &mut fc,
+            RunOptions {
+                output: Some(&jpg_path),
+                scale: 2.0,
+                quality: 82,
+                ..RunOptions::default()
+            },
+        )
+        .expect("2x jpg export ok");
+        assert_eq!(rep_2x.size, [800, 480]);
+        assert_eq!(image::image_dimensions(&jpg_path).unwrap(), (800, 480));
+
+        let rep_webp = execute_dsl(
+            dsl,
+            Path::new("."),
+            &mut fc,
+            RunOptions {
+                output: Some(&webp_path),
+                ..RunOptions::default()
+            },
+        )
+        .expect("webp export ok");
+        assert_eq!(rep_webp.size, [400, 240]);
+        assert_eq!(image::image_dimensions(&webp_path).unwrap(), (400, 240));
+
+        let _ = std::fs::remove_file(&jpg_path);
+        let _ = std::fs::remove_file(&webp_path);
+    }
+
+    #[test]
+    fn templates_multipage_autofix_and_explore() {
+        // 1) Templates + multi-page splitting
+        let multi = r#"
+let bg = #18181b
+canvas 500x300 {{bg}}
+  text "{{title}} · {{tag|DEFAULT}}" @center size=32 color=#ffffff bold
+---
+canvas 500x300 {{bg}}
+  text "Page 2: {{title}}" @center size=32 color=#ffffff bold
+"#;
+        let mut vars = HashMap::new();
+        vars.insert("title".into(), "Ep01".into());
+        let pages = workflow::preprocess_pages(multi, &vars).expect("preprocess ok");
+        assert_eq!(pages.len(), 2);
+        assert!(pages[0].contains("Ep01 · DEFAULT"));
+        assert!(pages[1].contains("Page 2: Ep01"));
+
+        // 2) Autofix heals low contrast + orphan line deterministically
+        let broken = r#"
+canvas 520x240 #f8fafc
+  col @center w=440 gap=12
+    text "零外部依赖纯血引擎构图" size=38 max-w=390 color=#ffffff bold
+    text "Sub" size=18 color=#0f172a
+"#;
+        let mut fc = FontCtx::new();
+        let before = execute_dsl(broken, Path::new("."), &mut fc, RunOptions { strict: true, ..RunOptions::default() }).unwrap();
+        assert_eq!(before.status, "warning");
+        let after = execute_dsl(broken, Path::new("."), &mut fc, RunOptions { strict: true, autofix: true, ..RunOptions::default() }).unwrap();
+        assert_eq!(after.status, "ok", "autofix should heal warnings: {:?}", after.diagnostics);
+        assert!(after.autofixes.as_ref().map(|v| !v.is_empty()).unwrap_or(false));
+
+        // 3) Explore generates 4 variants + contact sheet
+        let tmp_photo = env::temp_dir().join("picta_test_explore_src.png");
+        let sheet_out = env::temp_dir().join("picta_test_explore_sheet.png");
+        let mut photo = image::RgbaImage::from_pixel(400, 300, image::Rgba([40, 44, 52, 255]));
+        for y in 40..260 {
+            for x in 220..360 {
+                photo.put_pixel(x, y, image::Rgba([220, 170, 110, 255]));
+            }
+        }
+        photo.save(&tmp_photo).unwrap();
+
+        let exp = execute_explore(&tmp_photo, "光影器物", "2026 秋季展", &sheet_out, None, 90, &mut fc)
+            .expect("explore ok");
+        assert_eq!(exp["status"], "ok");
+        assert_eq!(exp["variants"].as_array().unwrap().len(), 4);
+        assert!(sheet_out.exists());
+
+        let _ = std::fs::remove_file(&tmp_photo);
+        let _ = std::fs::remove_file(&sheet_out);
+
+        // 4) CSV & JSONL batch data loader
+        let csv_p = env::temp_dir().join("picta_test_batch.csv");
+        let jsonl_p = env::temp_dir().join("picta_test_batch.jsonl");
+        std::fs::write(&csv_p, "ep,title\n01,\"First, Episode\"\n02,Second\n").unwrap();
+        std::fs::write(&jsonl_p, "{\"ep\":\"01\",\"title\":\"Alpha\"}\n{\"ep\":\"02\",\"title\":\"Beta\"}\n").unwrap();
+        let csv_rows = workflow::load_data_rows(&csv_p).unwrap();
+        let jsonl_rows = workflow::load_data_rows(&jsonl_p).unwrap();
+        assert_eq!(csv_rows.len(), 2);
+        assert_eq!(csv_rows[0]["title"], "First, Episode");
+        assert_eq!(jsonl_rows.len(), 2);
+        assert_eq!(jsonl_rows[1]["title"], "Beta");
+        let _ = std::fs::remove_file(&csv_p);
+        let _ = std::fs::remove_file(&jsonl_p);
     }
 }

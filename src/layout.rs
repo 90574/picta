@@ -615,6 +615,7 @@ fn build_taffy_node<'a>(
             fit,
             balance,
             vertical,
+            pangu,
             accent,
             weight,
             serif,
@@ -648,6 +649,7 @@ fn build_taffy_node<'a>(
                         accent: *accent,
                         balance: *balance,
                         vertical: *vertical,
+                        pangu: *pangu,
                     },
                     min_size: *min_size,
                     fit: *fit,
@@ -665,7 +667,7 @@ fn build_taffy_node<'a>(
             )
             .map_err(|e| format!("taffy error on '{}': {e:?}", node.id))?
         }
-        NodeKind::Icon { size, .. } => tree
+        NodeKind::Icon { size, .. } | NodeKind::Qr { size, .. } | NodeKind::Seal { size, .. } => tree
             .new_leaf_with_context(style, LeafData::Fixed { w: *size, h: *size })
             .map_err(|e| format!("taffy error on '{}': {e:?}", node.id))?,
         NodeKind::Sparkline { .. } => tree
@@ -789,6 +791,7 @@ fn extract_resolved(
         fit,
         balance,
         vertical,
+        pangu,
         accent,
         weight,
         serif,
@@ -814,6 +817,7 @@ fn extract_resolved(
             accent: *accent,
             balance: *balance,
             vertical: *vertical,
+            pangu: *pangu,
         };
         if *vertical {
             match font_ctx.shape_vertical(content, ts, cap_h) {
@@ -988,5 +992,7 @@ fn kind_name(k: &NodeKind) -> &'static str {
         NodeKind::Icon { .. } => "icon",
         NodeKind::Sparkline { .. } => "sparkline",
         NodeKind::Bar { .. } => "bar",
+        NodeKind::Qr { .. } => "qr",
+        NodeKind::Seal { .. } => "seal",
     }
 }

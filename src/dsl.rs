@@ -319,6 +319,82 @@ impl FontWeight {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlendKind {
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    SoftLight,
+}
+
+impl BlendKind {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "normal" => Ok(Self::Normal),
+            "multiply" => Ok(Self::Multiply),
+            "screen" => Ok(Self::Screen),
+            "overlay" => Ok(Self::Overlay),
+            "soft-light" | "soft_light" | "softlight" => Ok(Self::SoftLight),
+            _ => Err(format!(
+                "unknown blend '{s}' (expected normal|multiply|screen|overlay|soft-light)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskShape {
+    Circle,
+    Arch,
+    Pill,
+}
+
+impl MaskShape {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "circle" => Ok(Self::Circle),
+            "arch" => Ok(Self::Arch),
+            "pill" => Ok(Self::Pill),
+            _ => Err(format!("unknown mask '{s}' (expected circle|arch|pill)")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameKind {
+    Mac,
+    Browser,
+    Phone,
+}
+
+impl FrameKind {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "mac" | "window" => Ok(Self::Mac),
+            "browser" | "web" => Ok(Self::Browser),
+            "phone" | "mobile" => Ok(Self::Phone),
+            _ => Err(format!("unknown frame '{s}' (expected mac|browser|phone)")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealStyle {
+    Baiwen,
+    Zhuwen,
+}
+
+impl SealStyle {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "baiwen" | "solid" | "filled" => Ok(Self::Baiwen),
+            "zhuwen" | "outline" | "hollow" => Ok(Self::Zhuwen),
+            _ => Err(format!("unknown seal style '{s}' (expected baiwen|zhuwen)")),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Filter {
     Blur(f32),
@@ -341,6 +417,16 @@ pub enum Filter {
         color: Color,
     },
     Grain(f32),
+    Duotone(Color, Color),
+    Vignette(f32),
+    Contrast(f32),
+    Saturate(f32),
+    Warmth(f32),
+    Mask(MaskShape),
+    Frame {
+        kind: FrameKind,
+        bg: Option<Color>,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -358,6 +444,8 @@ pub struct CommonProps {
     pub grow: f32,
     pub anchor: Option<Anchor>,
     pub margin: Edges,
+    pub blend: BlendKind,
+    pub rotate: f32,
     pub filters: Vec<Filter>,
 }
 
@@ -371,6 +459,8 @@ impl Default for CommonProps {
             grow: 0.0,
             anchor: None,
             margin: Edges::default(),
+            blend: BlendKind::Normal,
+            rotate: 0.0,
             filters: Vec::new(),
         }
     }
@@ -420,9 +510,12 @@ pub enum NodeKind {
         fit: bool,
         balance: bool,
         vertical: bool,
+        pangu: bool,
         color: TextColor,
         accent: Option<Color>,
         mark: Option<Color>,
+        stroke: Option<(Color, f32)>,
+        outline_only: bool,
         weight: FontWeight,
         serif: bool,
         tracking: f32,
@@ -451,6 +544,23 @@ pub enum NodeKind {
         track: Color,
         radius: f32,
     },
+    Qr {
+        content: String,
+        size: f32,
+        color: Color,
+        bg: Option<Color>,
+        dots: bool,
+        quiet: u32,
+        radius: f32,
+    },
+    Seal {
+        content: String,
+        size: f32,
+        color: Color,
+        style: SealStyle,
+        radius: f32,
+        rough: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -468,6 +578,99 @@ pub struct Document {
     pub height: u32,
     pub background: Background,
     pub children: Vec<Node>,
+}
+
+impl Document {
+    /// Uniformly scale every pixel dimension, font size, radius, margin, and filter radius
+    /// for crisp Retina (`--scale 2`) / high-DPI rendering with identical proportions.
+    pub fn scale_by(&mut self, s: f32) {
+        if (s - 1.0).abs() < 1e-4 || s <= 0.0 {
+            return;
+        }
+        self.width = ((self.width as f32 * s).round() as u32).clamp(1, 8192);
+        self.height = ((self.height as f32 * s).round() as u32).clamp(1, 8192);
+        for c in &mut self.children {
+            scale_node(c, s);
+        }
+    }
+}
+
+fn scale_dim(d: &mut Option<Dim>, s: f32) {
+    if let Some(Dim::Px(v)) = d {
+        *v *= s;
+    }
+}
+
+fn scale_edges(e: &mut Edges, s: f32) {
+    e.top *= s;
+    e.right *= s;
+    e.bottom *= s;
+    e.left *= s;
+}
+
+fn scale_box(bp: &mut BoxProps, s: f32) {
+    scale_edges(&mut bp.pad, s);
+    bp.gap *= s;
+    if bp.radius < 900.0 {
+        bp.radius *= s;
+    }
+    if let Some(b) = &mut bp.border {
+        b.width *= s;
+    }
+}
+
+fn scale_node(n: &mut Node, s: f32) {
+    scale_dim(&mut n.common.w, s);
+    scale_dim(&mut n.common.h, s);
+    scale_dim(&mut n.common.max_w, s);
+    scale_dim(&mut n.common.max_h, s);
+    scale_edges(&mut n.common.margin, s);
+    for f in &mut n.common.filters {
+        match f {
+            Filter::Blur(r) | Filter::Glass(r) => *r *= s,
+            Filter::Round(r) if *r < 900.0 => *r *= s,
+            Filter::Shadow { dx, dy, blur, .. } => {
+                *dx *= s;
+                *dy *= s;
+                *blur *= s;
+            }
+            _ => {}
+        }
+    }
+    match &mut n.kind {
+        NodeKind::Col(bp) | NodeKind::Row(bp) | NodeKind::Rect(bp) => scale_box(bp, s),
+        NodeKind::Img { .. } => {}
+        NodeKind::Text { size, min_size, tracking, stroke, .. } => {
+            *size *= s;
+            *min_size *= s;
+            *tracking *= s;
+            if let Some((_, sw)) = stroke {
+                *sw *= s;
+            }
+        }
+        NodeKind::Icon { size, .. } => *size *= s,
+        NodeKind::Sparkline { stroke, .. } => *stroke *= s,
+        NodeKind::Bar { radius, .. } => {
+            if *radius < 900.0 {
+                *radius *= s;
+            }
+        }
+        NodeKind::Qr { size, radius, .. } => {
+            *size *= s;
+            if *radius < 900.0 {
+                *radius *= s;
+            }
+        }
+        NodeKind::Seal { size, radius, .. } => {
+            *size *= s;
+            if *radius < 900.0 {
+                *radius *= s;
+            }
+        }
+    }
+    for c in &mut n.children {
+        scale_node(c, s);
+    }
 }
 
 pub fn parse(input: &str) -> Result<Document, String> {
@@ -667,9 +870,12 @@ fn parse_node_line(
             let mut fit = false;
             let mut balance = false;
             let mut vertical = false;
+            let mut pangu = true;
             let mut color = TextColor::Fixed(Color::WHITE);
             let mut accent = None;
             let mut mark = None;
+            let mut stroke: Option<(Color, f32)> = None;
+            let mut outline_only = false;
             let mut weight = FontWeight::Regular;
             let mut serif = false;
             let mut tracking_px = 0.0f32;
@@ -686,6 +892,26 @@ fn parse_node_line(
                     serif = true;
                 } else if tok == "vertical" {
                     vertical = true;
+                } else if tok == "raw" || tok == "no-pangu" {
+                    pangu = false;
+                } else if tok == "pangu" {
+                    pangu = true;
+                } else if tok == "outline" {
+                    outline_only = true;
+                    if stroke.is_none() {
+                        stroke = Some((Color::WHITE, 2.0));
+                    }
+                } else if let Some(v) = tok.strip_prefix("outline=") {
+                    outline_only = true;
+                    let (cs, ws) = v.split_once(':').unwrap_or((v, "2"));
+                    let sc = Color::parse(cs).map_err(|e| format!("line {line_no}: {e}"))?;
+                    let sw = parse_f32(ws, "outline width", line_no)?.max(0.5);
+                    stroke = Some((sc, sw));
+                } else if let Some(v) = tok.strip_prefix("stroke=") {
+                    let (cs, ws) = v.split_once(':').unwrap_or((v, "2"));
+                    let sc = Color::parse(cs).map_err(|e| format!("line {line_no}: {e}"))?;
+                    let sw = parse_f32(ws, "stroke width", line_no)?.max(0.5);
+                    stroke = Some((sc, sw));
                 } else if tok == "fit" {
                     fit = true;
                 } else if tok == "balance" {
@@ -725,6 +951,15 @@ fn parse_node_line(
                     parse_common(tok, line_no, &mut common, &mut custom_id)?;
                 }
             }
+            if outline_only {
+                if let TextColor::Fixed(c) = color {
+                    if let Some((sc, sw)) = stroke {
+                        if sc == Color::WHITE && c != Color::WHITE {
+                            stroke = Some((c, sw));
+                        }
+                    }
+                }
+            }
             let tracking = tracking_em.map(|e| e * size).unwrap_or(tracking_px);
             NodeKind::Text {
                 content,
@@ -733,9 +968,12 @@ fn parse_node_line(
                 fit,
                 balance,
                 vertical,
+                pangu,
                 color,
                 accent,
                 mark,
+                stroke,
+                outline_only,
                 weight,
                 serif,
                 tracking,
@@ -842,6 +1080,76 @@ fn parse_node_line(
             }
             NodeKind::Bar { value, color, track, radius }
         }
+        "qr" => {
+            let content = tokens
+                .get(1)
+                .ok_or_else(|| format!("line {line_no}: qr requires a quoted string or URL"))?
+                .clone();
+            let mut size = 120.0f32;
+            let mut color = Color { r: 24, g: 24, b: 27, a: 255 };
+            let mut bg = Some(Color::WHITE);
+            let mut dots = false;
+            let mut quiet = 2u32;
+            let mut radius = 6.0f32;
+            for tok in &tokens[2..] {
+                if tok == "dots" {
+                    dots = true;
+                } else if let Some(v) = tok.strip_prefix("size=") {
+                    size = parse_f32(v, "qr size", line_no)?.max(32.0);
+                } else if let Some(v) = tok.strip_prefix("color=") {
+                    color = Color::parse(v).map_err(|e| format!("line {line_no}: {e}"))?;
+                } else if let Some(v) = tok.strip_prefix("bg=") {
+                    bg = if v == "none" || v == "transparent" {
+                        None
+                    } else {
+                        Some(Color::parse(v).map_err(|e| format!("line {line_no}: {e}"))?)
+                    };
+                } else if let Some(v) = tok.strip_prefix("quiet=") {
+                    quiet = v
+                        .parse::<u32>()
+                        .map_err(|_| format!("line {line_no}: invalid qr quiet '{v}'"))?
+                        .min(8);
+                } else if let Some(v) = tok.strip_prefix("r=") {
+                    radius = parse_f32(v, "qr radius", line_no)?.max(0.0);
+                } else {
+                    parse_common(tok, line_no, &mut common, &mut custom_id)?;
+                }
+            }
+            NodeKind::Qr { content, size, color, bg, dots, quiet, radius }
+        }
+        "seal" => {
+            let content = tokens
+                .get(1)
+                .ok_or_else(|| format!("line {line_no}: seal requires quoted stamp characters (1..=4 chars)"))?
+                .clone();
+            let mut size = 56.0f32;
+            let mut color = Color { r: 184, g: 50, b: 32, a: 235 }; // traditional vermilion seal ink
+            let mut style = SealStyle::Baiwen;
+            let mut radius = 4.0f32;
+            let mut rough = true;
+            for tok in &tokens[2..] {
+                if tok == "zhuwen" {
+                    style = SealStyle::Zhuwen;
+                } else if tok == "baiwen" {
+                    style = SealStyle::Baiwen;
+                } else if tok == "clean" {
+                    rough = false;
+                } else if tok == "rough" {
+                    rough = true;
+                } else if let Some(v) = tok.strip_prefix("style=") {
+                    style = SealStyle::parse(v).map_err(|e| format!("line {line_no}: {e}"))?;
+                } else if let Some(v) = tok.strip_prefix("size=") {
+                    size = parse_f32(v, "seal size", line_no)?.max(20.0);
+                } else if let Some(v) = tok.strip_prefix("color=") {
+                    color = Color::parse(v).map_err(|e| format!("line {line_no}: {e}"))?;
+                } else if let Some(v) = tok.strip_prefix("r=") {
+                    radius = parse_f32(v, "seal radius", line_no)?.max(0.0);
+                } else {
+                    parse_common(tok, line_no, &mut common, &mut custom_id)?;
+                }
+            }
+            NodeKind::Seal { content, size, color, style, radius, rough }
+        }
         other => return Err(format!("line {line_no}: unknown node type '{other}'")),
     };
 
@@ -854,6 +1162,8 @@ fn parse_node_line(
         "icon" => "icon",
         "sparkline" => "sparkline",
         "bar" => "bar",
+        "qr" => "qr",
+        "seal" => "seal",
         _ => unreachable!(),
     };
     let count = counters.entry(tag_static).or_insert(0);
@@ -923,6 +1233,11 @@ fn parse_common(
         common.grow = parse_f32(v, "grow", line_no)?.max(0.0);
     } else if let Some(v) = tok.strip_prefix("margin=") {
         common.margin = Edges::parse(v).map_err(|e| format!("line {line_no}: {e}"))?;
+    } else if let Some(v) = tok.strip_prefix("blend=") {
+        common.blend = BlendKind::parse(v).map_err(|e| format!("line {line_no}: {e}"))?;
+    } else if let Some(v) = tok.strip_prefix("rotate=") {
+        let deg_str = v.strip_suffix("deg").unwrap_or(v);
+        common.rotate = parse_f32(deg_str, "rotate", line_no)?;
     } else if let Some(v) = tok.strip_prefix("id=") {
         *custom_id = Some(v.to_string());
     } else {
@@ -1067,6 +1382,62 @@ fn parse_filter(seg: &str, line_no: usize) -> Result<Filter, String> {
                 None => 0.035,
             };
             Ok(Filter::Grain(s))
+        }
+        "duotone" => {
+            if args.len() != 2 {
+                return Err(format!("line {line_no}: duotone(#dark, #light) requires 2 colors"));
+            }
+            let dark = Color::parse(args[0]).map_err(|e| format!("line {line_no}: {e}"))?;
+            let light = Color::parse(args[1]).map_err(|e| format!("line {line_no}: {e}"))?;
+            Ok(Filter::Duotone(dark, light))
+        }
+        "vignette" => {
+            let s = match args.first().copied() {
+                Some(v) => parse_f32(v, "vignette strength", line_no)?.clamp(0.0, 1.0),
+                None => 0.45,
+            };
+            Ok(Filter::Vignette(s))
+        }
+        "contrast" => {
+            let f = parse_f32(
+                args.first().ok_or_else(|| format!("line {line_no}: contrast(factor) requires 1 arg"))?,
+                "contrast factor",
+                line_no,
+            )?;
+            Ok(Filter::Contrast(f.clamp(0.0, 3.0)))
+        }
+        "saturate" => {
+            let f = parse_f32(
+                args.first().ok_or_else(|| format!("line {line_no}: saturate(factor) requires 1 arg"))?,
+                "saturate factor",
+                line_no,
+            )?;
+            Ok(Filter::Saturate(f.clamp(0.0, 3.0)))
+        }
+        "warmth" => {
+            let w = parse_f32(
+                args.first().ok_or_else(|| format!("line {line_no}: warmth(-1..1) requires 1 arg"))?,
+                "warmth",
+                line_no,
+            )?;
+            Ok(Filter::Warmth(w.clamp(-1.0, 1.0)))
+        }
+        "mask" => {
+            let shape = args
+                .first()
+                .ok_or_else(|| format!("line {line_no}: mask(circle|arch|pill) requires 1 arg"))?;
+            Ok(Filter::Mask(MaskShape::parse(shape).map_err(|e| format!("line {line_no}: {e}"))?))
+        }
+        "frame" => {
+            let kind = match args.first().copied() {
+                Some(k) => FrameKind::parse(k).map_err(|e| format!("line {line_no}: {e}"))?,
+                None => FrameKind::Mac,
+            };
+            let bg = match args.get(1).copied() {
+                Some(c) => Some(Color::parse(c).map_err(|e| format!("line {line_no}: {e}"))?),
+                None => None,
+            };
+            Ok(Filter::Frame { kind, bg })
         }
         other => Err(format!("line {line_no}: unknown filter '{other}'")),
     }

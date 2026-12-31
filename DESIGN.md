@@ -1,4 +1,4 @@
-# Picta — Design Spec (v0.3)
+# Picta — Design Spec (v0.4)
 
 A zero-dependency, pure-Rust 2D composition & layout engine built for AI agents.
 
@@ -32,18 +32,28 @@ canvas 1200x630 #0f172a
   img "badge.png" @bottom-right margin=24 w=96 | round(12)
 ```
 
-### Primitives (8)
+### Primitives (10)
 
 | Node | Positional Args | Key Properties |
 | :--- | :--- | :--- |
-| `canvas` | `WxH\|preset` `[#bg\|grad(...)]` | Root node (required, line 1). Accepts `WxH` or presets (`og`, `xhs`, `bili`, `square`, `story`, `poster`, `portrait`, `wechat`, `banner`, `a4`). Default bg `#00000000`. Supports linear gradient `grad(#a,#b[,angle])`. |
-| `col` / `row` | — | `pad` (`N` or `V,H`), `gap`, `align` (`start\|center\|end`), `justify` (`start\|center\|end\|between`), `w`, `h`, `max-w`, `max-h` (px or `%`), `grow`, `bg` (`#hex` or `grad(...)`), `r`, `border` (`#color[:width]`), `clip`, `@anchor`, `margin`, `id` |
+| `canvas` | `WxH\|preset` `[#bg\|grad(...)]` | Root node (required, line 1). Accepts `WxH` or presets (`og`, `xhs`, `bili`, `square`, `story`, `poster`, `portrait`, `wechat`, `banner`, `a4`). Default bg `#00000000`. Supports linear gradient `grad(#a,#b[,angle])`. Multiple pages may be separated by `---` or repeated top-level `canvas` lines, sharing top-level `let key = value` variables. |
+| `col` / `row` | — | `pad` (`N` or `V,H`), `gap`, `align` (`start\|center\|end`), `justify` (`start\|center\|end\|between`), `w`, `h`, `max-w`, `max-h` (px or `%`), `grow`, `bg` (`#hex` or `grad(...)`), `r`, `border` (`#color[:width]`), `clip`, `blend`, `rotate`, `@anchor`, `margin`, `id` |
 | `rect` | — | Same box/container props as `col` (acts as single-column box container if it has children). |
-| `img` | `"path"` | `fit` (`cover\|contain\|fill`), `focus` (`auto\|center\|top\|bottom\|left\|right`), `w`, `h`, `@anchor`, `margin`, `id`, plus `|` filters. |
-| `text` | `"content"` | `size` (default `24`), `fit` / `min-size` (auto-shrink to fit `max-w`/`max-h`), `balance` (even line widths, prevents orphan lines), `vertical` (traditional right-to-left vertical CJK columns with vertical punctuation), `color` (`#hex` or `auto`), `accent` (`#hex` for `**重点**`), `mark` (`#hex` for `==高亮==`), `weight` (`thin\|light\|regular\|medium\|semibold\|bold\|black`, shorthands `light`/`bold`), `serif` (auto-selects OS serif / CJK Songti), `tracking` (letter-spacing in `px` or `em`), `align` (`left\|center\|right`), `font` (`"name-or-path"`), `line-height` (default `1.25`), `w`, `max-w`, `max-h`, `@anchor`, `margin`, `id`. |
-| `icon` | `<name>` or `path="M..."` | 30 built-in 24×24 Lucide-style monochrome vector icons (plus custom SVG path `M/L/H/V/Q/C/Z`). Props: `size` (default `24`), `color` (`#hex` or `auto`), `stroke` (default `2.0`), `fill`, `@anchor`, `margin`, `id`. |
-| `sparkline` | `v1,v2,...` | Minimal vector trend chart. Props: `w` (default `200`), `h` (default `56`), `color`, `fill` (soft vertical gradient area fill), `stroke` (default `2.5`), `smooth`, `dots`, `@anchor`, `margin`, `id`. |
-| `bar` | `0..1 \| N% \| A/B` | Horizontal progress / comparison bar. Props: `w` (default `200` or `%`), `h` (default `10`), `color` (`#hex` or `grad(...)`), `track` (default `#ffffff24`), `r` (default `999`), `@anchor`, `margin`, `id`. |
+| `img` | `"path"` | `fit` (`cover\|contain\|fill`), `focus` (`auto\|center\|top\|bottom\|left\|right`), `w`, `h`, `blend`, `rotate`, `@anchor`, `margin`, `id`, plus `|` filters. |
+| `text` | `"content"` | `size` (default `24`), `fit` / `min-size` (auto-shrink to fit `max-w`/`max-h`), `balance` (even line widths), `vertical` (traditional right-to-left vertical CJK columns with vertical punctuation), `pangu` (default on; automatic `0.18em` CJK-Latin/digit spacing; opt out with `raw`), `color` (`#hex` or `auto`), `accent` (`#hex` for `**重点**`), `mark` (`#hex` for `==高亮==`), `stroke=#hex[:width]` / `outline[=#hex[:width]]` (stroked or hollow display typography), `weight` (`thin\|light\|regular\|medium\|semibold\|bold\|black`, shorthands `light`/`bold`), `serif` (auto-selects OS serif / CJK Songti), `tracking` (`px` or `em`), `align` (`left\|center\|right`), `font`, `line-height`, `blend`, `rotate`, `w`, `max-w`, `max-h`, `@anchor`, `margin`, `id`. |
+| `icon` | `<name>` or `path="M..."` | 30 built-in 24×24 Lucide-style monochrome vector icons (plus custom SVG path `M/L/H/V/Q/C/Z`). Props: `size`, `color` (`#hex` or `auto`), `stroke`, `fill`, `blend`, `rotate`, `@anchor`, `margin`, `id`. |
+| `sparkline` | `v1,v2,...` | Minimal vector trend chart. Props: `w`, `h`, `color`, `fill`, `stroke`, `smooth`, `dots`, `blend`, `rotate`, `@anchor`, `margin`, `id`. |
+| `bar` | `0..1 \| N% \| A/B` | Horizontal progress / comparison bar. Props: `w`, `h`, `color` (`#hex` or `grad(...)`), `track`, `r`, `blend`, `rotate`, `@anchor`, `margin`, `id`. |
+| `qr` | `"payload"` | Pure-Rust ISO/IEC 18004 scannable QR Code (Byte mode, EC Level M, V1..V10). Props: `size` (default `120`), `color`, `bg` (`#hex\|none`), `dots`, `quiet` (default `2`), `r`, `blend`, `rotate`, `@anchor`, `margin`, `id`. |
+| `seal` | `"印文"` | Traditional square chop stamp (1–4 chars in classic right-to-left vertical order). Props: `size` (default `56`), `color` (default `#b83220eb`), `style=baiwen\|zhuwen` (shorthands `baiwen`/`zhuwen`), `r`, `rough`/`clean`, `blend`, `rotate`, `@anchor`, `margin`, `id`. |
+
+### Layer Blending & Rotation (Any Node)
+- `blend=normal|multiply|screen|overlay|soft-light` — native `tiny-skia` compositing mode (e.g. `multiply` ink onto paper, `screen` light onto dark photo).
+- `rotate=<deg>` — smooth bilinear rotation around node center (e.g. `rotate=90` vertical folio).
+
+### Templates & Multi-Page Documents
+- Top-level `let key = value` declares defaults; `{{key}}` and `{{key|default}}` expand before `palette(...)` resolution, overridable by `--var key=value`, batch rows, or MCP `vars`.
+- Separate multiple pages with `---` (or repeated top-level `canvas ...` lines); pass `--contact-sheet sheet.png` to generate a numbered overview grid.
 
 ### Semantic Anchors (`@anchor`)
 
@@ -66,6 +76,11 @@ Applied left-to-right to the node's rasterized bitmap (`img`, `rect`, `col`/`row
 - `glass([radius])` — frosted glass blur of underlying rendered pixels clipped to node's rounded rect (default `16`)
 - `shadow([dx, dy, blur, #hex])` — soft drop shadow behind node (default `0, 12, 24, #0000005a`)
 - `grain([strength])` — deterministic subtle film grain (default `0.035`)
+- `duotone(#dark, #light)` — maps luminance between two ink tones
+- `vignette([strength])` — smooth radial lens darkening (default `0.45`)
+- `contrast(factor)` / `saturate(factor)` / `warmth(-1..1)` — photographic darkroom color grading
+- `mask(circle|arch|pill)` — geometric alpha masking
+- `frame(mac|browser|phone[, #bg])` — restrained device/window bezel framing for screenshots
 - `scrim(auto|0..1)` — paints minimum contrasting rounded pill behind `text` when WCAG contrast falls short
 
 ---
@@ -101,10 +116,12 @@ Single crate, flat `src/` layout:
 - `src/font.rs` — `cosmic-text` font system init + embedded fallback + text measurement
 - `src/layout.rs` — AST → `taffy` tree + `@anchor`/`@auto*` overlay solver → resolved `Rect`s
 - `src/probe.rs` — palette extraction, `palette()` resolver, saliency crop, energy map, `--scaffold`
-- `src/render.rs` — `tiny-skia` painter + pipe filters + infographic primitives + debug overlay
+- `src/qr.rs` — pure-Rust ISO/IEC 18004 QR Code encoder (Byte mode, EC Level M, V1..V10)
+- `src/workflow.rs` — template variables, multi-page splitting, batch CSV/JSONL, contact sheets, `explore`, `--autofix`
+- `src/render.rs` — `tiny-skia` painter + darkroom/mask/frame pipe filters + QR/seal/infographic primitives + debug overlay
 - `src/oracle.rs` — 12 deterministic Visual & Aesthetic checks + quantitative fix report
-- `src/mcp.rs` — synchronous stdio JSON-RPC 2.0 MCP server (`render`, `inspect`, `probe`)
-- `src/main.rs` — CLI entrypoint (`render`, `inspect`, `probe`, `mcp`)
+- `src/mcp.rs` — synchronous stdio JSON-RPC 2.0 MCP server (`render`, `inspect`, `probe`, `explore`)
+- `src/main.rs` — CLI entrypoint (`render`, `inspect`, `probe`, `batch`, `explore`, `mcp`)
 
 ---
 
@@ -151,17 +168,20 @@ Returns compact JSON (`status`: `"ok" | "warning" | "error"`):
 
 ### CLI
 ```bash
-picta render spec.picta -o out.png [--debug dbg.png] [--presets og,xhs,square] [--strict]
-picta inspect spec.picta [--preset og] [--strict] # layout + oracle without writing image
-picta probe photo.jpg [--scaffold]                # palette + 3x3 quietest @anchor zones + optional DSL scaffold
-picta mcp                                         # stdio JSON-RPC MCP server
+picta render spec.picta -o out.png [--debug dbg.png] [--presets og,xhs,square] [--var k=v] [--scale 2] [--quality 85] [--autofix] [--contact-sheet sheet.png] [--strict]
+picta inspect spec.picta [--preset og] [--var k=v] [--scale 2] [--autofix] [--strict]
+picta probe photo.jpg [--scaffold[=auto|vertical|cinema]]
+picta batch template.picta --data rows.jsonl --out-dir out/ [--pattern "{_index}.jpg"] [--scale 2] [--quality 85] [--autofix] [--contact-sheet sheet.png]
+picta explore photo.jpg --title "Headline" [--subtitle "..."] -o sheet.png [--preset poster]
+picta mcp
 ```
 Passing `-` reads DSL from stdin.
 
-### MCP Tools (3 tools, minimal schema)
-- `render`: `{ dsl: string, output: string, debug_output?: string, base_dir?: string, preset?: string, strict?: boolean }` → renders image(s), returns diagnostic JSON.
-- `inspect`: `{ dsl: string, base_dir?: string, preset?: string, strict?: boolean }` → validates DSL, computes layout & runs oracle in-memory, returns node boxes + diagnostic JSON.
-- `probe`: `{ path: string, base_dir?: string, scaffold?: boolean }` → analyzes an existing image deterministically (palette, accent, 3×3 quietest/busiest `@anchor` zones, recommended text colors, and optional editable Picta DSL scaffold) without vision tokens.
+### MCP Tools (4 tools, minimal schema)
+- `render`: `{ dsl, output, debug_output?, base_dir?, preset?, vars?, scale?, quality?, autofix?, strict? }` → renders PNG/JPG/WebP, returns diagnostic JSON.
+- `inspect`: `{ dsl, base_dir?, preset?, vars?, scale?, autofix?, strict? }` → validates DSL, computes layout & runs oracle in-memory.
+- `probe`: `{ path, base_dir?, scaffold? }` → analyzes an existing image deterministically without vision tokens.
+- `explore`: `{ path, title, subtitle?, output, base_dir?, preset?, quality? }` → renders 4 distinct poster directions into a numbered 2×2 contact sheet and returns all 4 editable DSLs.
 
 ---
 

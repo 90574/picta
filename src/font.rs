@@ -28,6 +28,7 @@ pub struct TextStyle<'a> {
     pub accent: Option<Color>,
     pub balance: bool,
     pub vertical: bool,
+    pub pangu: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -160,10 +161,57 @@ pub struct ShapedText {
     pub buffer: Buffer,
     pub width: f32,
     pub height: f32,
+    pub size: f32,
     pub tracking: f32,
+    pub pangu: bool,
     pub align: Align,
     pub missing_glyphs: Vec<char>,
     pub metrics: TextMetrics,
+}
+
+fn is_cjk_char(c: char) -> bool {
+    ('\u{2E80}'..='\u{9FFF}').contains(&c) || ('\u{F900}'..='\u{FAFF}').contains(&c)
+}
+
+fn is_latin_or_digit(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+}
+
+/// Compute cumulative per-glyph horizontal offset combining `tracking` and Pangu CJK-Latin
+/// micro-spacing (`0.18em` between CJK and ASCII alphanumeric glyphs), returning `(offsets, total_extra)`.
+pub fn compute_glyph_offsets(
+    run: &cosmic_text::LayoutRun<'_>,
+    tracking: f32,
+    size: f32,
+    pangu: bool,
+) -> (Vec<f32>, f32) {
+    let n = run.glyphs.len();
+    let mut offsets = Vec::with_capacity(n);
+    let mut acc = 0.0f32;
+    let pangu_gap = if pangu { size * 0.18 } else { 0.0 };
+    let mut prev_last: Option<char> = None;
+
+    for (gi, g) in run.glyphs.iter().enumerate() {
+        let slice = run.text.get(g.start..g.end).unwrap_or("");
+        let first_ch = slice.chars().next();
+        if gi > 0 {
+            acc += tracking;
+            if pangu_gap > 0.0 {
+                if let (Some(p), Some(c)) = (prev_last, first_ch) {
+                    if (is_cjk_char(p) && is_latin_or_digit(c))
+                        || (is_latin_or_digit(p) && is_cjk_char(c))
+                    {
+                        acc += pangu_gap;
+                    }
+                }
+            }
+        }
+        offsets.push(acc);
+        if let Some(last_ch) = slice.chars().next_back() {
+            prev_last = Some(last_ch);
+        }
+    }
+    (offsets, acc)
 }
 
 impl FontCtx {
@@ -312,6 +360,7 @@ impl FontCtx {
                 accent: None,
                 balance: false,
                 vertical: false,
+                pangu: true,
             },
             max_width,
         )
@@ -358,7 +407,7 @@ impl FontCtx {
         // First shape at `max_width`; only tighten wrap width if positive tracking actually
         // pushes a line past `max_width` (keeps re-shaping at `rect.w` 100% idempotent).
         let first = self.shape_spans_at(content, style, max_width, max_width)?;
-        if style.tracking > 0.0 {
+        if style.tracking > 0.0 || style.pangu {
             if let Some(mw) = max_width {
                 if first.metrics.max_line_w > mw + 0.5 {
                     let shrunk = (mw - (first.metrics.max_line_w - mw)).max(style.size);
@@ -503,7 +552,8 @@ impl FontCtx {
 
         for run in buffer.layout_runs() {
             line_count += 1;
-            let tracked_w = (run.line_w + style.tracking * run.glyphs.len().saturating_sub(1) as f32).max(1.0);
+            let (_, extra_total) = compute_glyph_offsets(&run, style.tracking, size, style.pangu);
+            let tracked_w = (run.line_w + extra_total).max(1.0);
             measured_w = measured_w.max(tracked_w);
             last_line_w = tracked_w;
             last_line_text.clear();
@@ -547,7 +597,9 @@ impl FontCtx {
             buffer,
             width: final_w.max(1.0),
             height: measured_h.ceil().max(1.0),
+            size,
             tracking: style.tracking,
+            pangu: style.pangu,
             align: style.align,
             missing_glyphs: missing,
             metrics: TextMetrics {
@@ -697,6 +749,7 @@ impl FontCtx {
                         align: Align::Start,
                         balance: false,
                         vertical: false,
+                        pangu: false,
                         accent: None,
                         ..style
                     };

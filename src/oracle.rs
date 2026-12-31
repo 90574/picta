@@ -37,6 +37,8 @@ pub struct Report {
     pub debug: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nodes: Option<Vec<NodeBox>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub autofixes: Option<Vec<String>>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -343,6 +345,7 @@ pub fn inspect(
         output,
         debug,
         nodes: node_boxes,
+        autofixes: None,
         diagnostics: diags,
     }
 }
@@ -360,6 +363,7 @@ fn suggest_clipping_fix(n: &ResolvedNode, bounds: RectF, font_ctx: &mut FontCtx)
         accent,
         balance,
         vertical,
+        pangu,
         ..
     } = &n.node.kind
     else {
@@ -384,6 +388,7 @@ fn suggest_clipping_fix(n: &ResolvedNode, bounds: RectF, font_ctx: &mut FontCtx)
                 accent: *accent,
                 balance: *balance,
                 vertical: false,
+                pangu: *pangu,
             },
             6.0,
             Some(avail_w),
@@ -513,6 +518,8 @@ fn check_anti_slop(
                         | NodeKind::Icon { .. }
                         | NodeKind::Sparkline { .. }
                         | NodeKind::Bar { .. }
+                        | NodeKind::Qr { .. }
+                        | NodeKind::Seal { .. }
                 ) || framed);
             if is_fg_mass && cw > 0.0 && ch > 0.0 {
                 let x0 = ((n.rect.x / cw).clamp(0.0, 1.0) * 64.0).floor() as usize;
