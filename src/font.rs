@@ -404,9 +404,18 @@ impl FontCtx {
         style: TextStyle<'_>,
         max_width: Option<f32>,
     ) -> Result<ShapedText, String> {
-        // First shape at `max_width`; only tighten wrap width if positive tracking actually
-        // pushes a line past `max_width` (keeps re-shaping at `rect.w` 100% idempotent).
-        let first = self.shape_spans_at(content, style, max_width, max_width)?;
+        // First shape at `wrap_w`; widen wrap budget slightly for negative tracking so tight
+        // display text doesn't prematurely wrap when re-shaped at its own measured `rect.w`,
+        // and tighten only if positive tracking / Pangu pushes a line past `max_width`.
+        let init_wrap = if style.tracking < 0.0 {
+            max_width.map(|mw| {
+                let est_chars = (mw / (style.size * 0.5).max(1.0)).ceil().max(1.0);
+                mw + (-style.tracking) * est_chars
+            })
+        } else {
+            max_width
+        };
+        let first = self.shape_spans_at(content, style, init_wrap, max_width)?;
         if style.tracking > 0.0 || style.pangu {
             if let Some(mw) = max_width {
                 if first.metrics.max_line_w > mw + 0.5 {

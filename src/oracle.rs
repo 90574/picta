@@ -21,6 +21,7 @@ pub struct Diagnostic {
 pub struct NodeBox {
     pub id: String,
     pub kind: &'static str,
+    pub line: usize,
     pub x: i32,
     pub y: i32,
     pub w: i32,
@@ -39,6 +40,8 @@ pub struct Report {
     pub nodes: Option<Vec<NodeBox>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub autofixes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub studio_url: Option<String>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -328,6 +331,7 @@ pub fn inspect(
                 .map(|n| NodeBox {
                     id: n.id.clone(),
                     kind: n.kind_name,
+                    line: n.node.line,
                     x: n.rect.x.round() as i32,
                     y: n.rect.y.round() as i32,
                     w: n.rect.w.round() as i32,
@@ -346,6 +350,7 @@ pub fn inspect(
         debug,
         nodes: node_boxes,
         autofixes: None,
+        studio_url: None,
         diagnostics: diags,
     }
 }

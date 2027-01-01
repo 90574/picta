@@ -7,6 +7,7 @@ mod oracle;
 mod probe;
 mod qr;
 mod render;
+mod studio;
 mod workflow;
 
 use std::collections::HashMap;
@@ -122,7 +123,7 @@ pub fn execute_single_page_pixmap(
     }
 
     if let Some(p) = opts.output {
-        render::save_pixmap_with_quality(&pixmap, p, opts.quality)?;
+        render::save_pixmap_with_meta(&pixmap, p, opts.quality, Some(page_src))?;
     }
     if let Some(dp) = opts.debug {
         let dbg_pm = render::render_debug_overlay(&pixmap, &resolved, &report.diagnostics, font_ctx);
@@ -160,9 +161,12 @@ fn print_help() {
            picta render <spec.picta|-> -o <out.png|.jpg|.webp> [--presets og,xhs] [--var k=v] [--scale 2] [--quality 85] [--autofix] [--contact-sheet <sheet.png>] [--debug <dbg.png>] [--strict]\n  \
            picta inspect <spec.picta|-> [--preset og] [--var k=v] [--scale 2] [--autofix] [--strict]\n  \
            picta probe <image> [--scaffold[=auto|vertical|cinema]]\n  \
+           picta tweak <spec.picta|-> [--set node.prop=val ...] [--nudge node=dx,dy ...] [-i|--in-place] [-o <out>] [--strict]\n  \
+           picta watch <spec.picta> -o <out.png|.jpg|.webp> [--preset og] [--scale 1] [--quality 90] [--autofix] [--strict]\n  \
+           picta studio <spec.picta> [--port 0] [--no-open]\n  \
            picta batch <template.picta> --data <rows.jsonl|csv> --out-dir <dir> [--pattern \"{{_index}}.png\"] [--preset og] [--scale 1] [--quality 90] [--autofix] [--contact-sheet <sheet.png>] [--strict]\n  \
            picta explore <image> --title \"...\" [--subtitle \"...\"] -o <sheet.png> [--preset poster] [--quality 90]\n  \
-           picta mcp\n",
+           picta mcp [--root <dir>]\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -179,17 +183,278 @@ fn main() {
         "render" => run_render(&args[1..], &mut font_ctx),
         "inspect" => run_inspect(&args[1..], &mut font_ctx),
         "probe" => run_probe(&args[1..]),
+        "tweak" => run_tweak(&args[1..], &mut font_ctx),
+        "watch" => run_watch(&args[1..], &mut font_ctx),
+        "studio" => run_studio(&args[1..], &mut font_ctx),
         "batch" => run_batch(&args[1..], &mut font_ctx),
         "explore" => run_explore(&args[1..], &mut font_ctx),
-        "mcp" => mcp::serve_stdio(&mut font_ctx),
+        "mcp" => run_mcp(&args[1..], &mut font_ctx),
         other => Err(format!(
-            "unknown subcommand '{other}' (expected: render, inspect, probe, batch, explore, mcp)"
+            "unknown subcommand '{other}' (expected: render, inspect, probe, tweak, watch, studio, batch, explore, mcp)"
         )),
     };
 
     if let Err(e) = res {
         eprintln!("error: {e}");
         process::exit(1);
+    }
+}
+
+fn run_mcp(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
+    let mut root: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" => {
+                i += 1;
+                root = Some(PathBuf::from(args.get(i).ok_or("missing dir after --root")?));
+            }
+            s => return Err(format!("unknown mcp flag '{s}'")),
+        }
+        i += 1;
+    }
+    mcp::serve_stdio(font_ctx, root.as_deref())
+}
+
+fn run_studio(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
+    let mut file: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut port = 0u16;
+    let mut auto_open = true;
+    let mut idle_minutes: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" | "-p" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing port number after --port")?;
+                port = v.parse::<u16>().map_err(|_| format!("invalid --port '{v}'"))?;
+            }
+            "-o" | "--output" => {
+                i += 1;
+                output = Some(PathBuf::from(args.get(i).ok_or("missing path after --output")?));
+            }
+            "--idle-minutes" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing minutes after --idle-minutes")?;
+                idle_minutes = Some(v.parse::<u64>().map_err(|_| format!("invalid --idle-minutes '{v}'"))?);
+            }
+            "--no-open" => auto_open = false,
+            s if s.starts_with('-') => return Err(format!("unknown studio flag '{s}'")),
+            s => {
+                if file.is_some() {
+                    return Err(format!("unexpected argument '{s}'"));
+                }
+                file = Some(PathBuf::from(s));
+            }
+        }
+        i += 1;
+    }
+    let path = file.ok_or("missing .picta or .png file path for studio")?;
+    studio::serve_studio(&path, output.as_deref(), port, auto_open, idle_minutes, font_ctx)
+}
+
+fn run_tweak(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
+    let mut input: Option<&str> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut in_place = false;
+    let mut preset: Option<&str> = None;
+    let mut scale = 1.0f32;
+    let mut quality = 90u8;
+    let mut strict = false;
+    let mut ops: Vec<workflow::TweakOp> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--set" | "-s" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing node.prop=value after --set")?;
+                let (lhs, val) = raw
+                    .split_once('=')
+                    .ok_or_else(|| format!("invalid --set '{raw}' (expected node.prop=value)"))?;
+                let (node, prop) = lhs
+                    .split_once('.')
+                    .ok_or_else(|| format!("invalid --set '{raw}' (expected node.prop=value)"))?;
+                ops.push(workflow::TweakOp::Set {
+                    node_id: node.trim().to_string(),
+                    prop: prop.trim().to_string(),
+                    value: val.to_string(),
+                });
+            }
+            "--nudge" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing node=dx,dy after --nudge")?;
+                let (node, coords) = raw
+                    .split_once('=')
+                    .ok_or_else(|| format!("invalid --nudge '{raw}' (expected node=dx,dy)"))?;
+                let (xs, ys) = coords
+                    .split_once(',')
+                    .ok_or_else(|| format!("invalid --nudge '{raw}' (expected dx,dy)"))?;
+                let dx: f32 = xs.trim().parse().map_err(|_| format!("invalid dx '{xs}'"))?;
+                let dy: f32 = ys.trim().parse().map_err(|_| format!("invalid dy '{ys}'"))?;
+                ops.push(workflow::TweakOp::Nudge {
+                    node_id: node.trim().to_string(),
+                    dx,
+                    dy,
+                });
+            }
+            "-i" | "--in-place" => in_place = true,
+            "-o" | "--output" => {
+                i += 1;
+                output = Some(PathBuf::from(args.get(i).ok_or("missing path after -o")?));
+            }
+            "--preset" => {
+                i += 1;
+                preset = Some(args.get(i).map(String::as_str).ok_or("missing preset after --preset")?);
+            }
+            "--scale" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing number after --scale")?;
+                scale = v.parse::<f32>().map_err(|_| format!("invalid --scale '{v}'"))?;
+            }
+            "--quality" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing number after --quality")?;
+                quality = v.parse::<u8>().map_err(|_| format!("invalid --quality '{v}'"))?;
+            }
+            "--strict" => strict = true,
+            s if s.starts_with('-') && s != "-" => return Err(format!("unknown tweak flag '{s}'")),
+            s => {
+                if input.is_some() {
+                    return Err(format!("unexpected argument '{s}'"));
+                }
+                input = Some(s);
+            }
+        }
+        i += 1;
+    }
+
+    let input_path = input.ok_or("missing input .picta file (or '-' for stdin)")?;
+    let (src, base_dir) = read_input(input_path)?;
+    let (patched, changes) = workflow::apply_tweaks(&src, &ops)?;
+    if in_place && input_path != "-" {
+        std::fs::write(input_path, &patched)
+            .map_err(|e| format!("failed writing '{input_path}': {e}"))?;
+    }
+    let size_override = preset.map(dsl::parse_size_or_preset).transpose()?;
+    let report = execute_dsl(
+        &patched,
+        &base_dir,
+        font_ctx,
+        RunOptions {
+            output: output.as_deref(),
+            include_nodes: output.is_none(),
+            strict,
+            size_override,
+            scale,
+            quality,
+            ..RunOptions::default()
+        },
+    )?;
+
+    let mut resp = serde_json::json!({
+        "changes": changes,
+        "report": report,
+    });
+    if !in_place {
+        resp["dsl"] = serde_json::Value::String(patched);
+    }
+    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+    Ok(())
+}
+
+fn run_watch(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut preset: Option<&str> = None;
+    let mut scale = 1.0f32;
+    let mut quality = 90u8;
+    let mut autofix = false;
+    let mut strict = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--output" => {
+                i += 1;
+                output = Some(PathBuf::from(args.get(i).ok_or("missing path after -o")?));
+            }
+            "--preset" => {
+                i += 1;
+                preset = Some(args.get(i).map(String::as_str).ok_or("missing preset after --preset")?);
+            }
+            "--scale" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing number after --scale")?;
+                scale = v.parse::<f32>().map_err(|_| format!("invalid --scale '{v}'"))?;
+            }
+            "--quality" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing number after --quality")?;
+                quality = v.parse::<u8>().map_err(|_| format!("invalid --quality '{v}'"))?;
+            }
+            "--autofix" => autofix = true,
+            "--strict" => strict = true,
+            s if s.starts_with('-') => return Err(format!("unknown watch flag '{s}'")),
+            s => {
+                if input.is_some() {
+                    return Err(format!("unexpected argument '{s}'"));
+                }
+                input = Some(PathBuf::from(s));
+            }
+        }
+        i += 1;
+    }
+
+    let in_path = input.ok_or("missing .picta file path for watch")?;
+    let out_path = output.ok_or("missing -o <output> path for watch")?;
+    let size_override = preset.map(dsl::parse_size_or_preset).transpose()?;
+    let base_dir = in_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+
+    eprintln!("Watching {} -> {} (Ctrl+C to stop)", in_path.display(), out_path.display());
+    let mut last_mtime: Option<std::time::SystemTime> = None;
+
+    loop {
+        let cur_mtime = std::fs::metadata(&in_path).and_then(|m| m.modified()).ok();
+        if cur_mtime.is_some() && cur_mtime != last_mtime {
+            last_mtime = cur_mtime;
+            let start = std::time::Instant::now();
+            match std::fs::read_to_string(&in_path).and_then(|src| {
+                execute_dsl(
+                    &src,
+                    &base_dir,
+                    font_ctx,
+                    RunOptions {
+                        output: Some(&out_path),
+                        strict,
+                        size_override,
+                        scale,
+                        quality,
+                        autofix,
+                        ..RunOptions::default()
+                    },
+                )
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
+            }) {
+                Ok(rep) => {
+                    eprintln!(
+                        "[{}ms] {} ({}x{}, {} diagnostics)",
+                        start.elapsed().as_millis(),
+                        rep.status.to_uppercase(),
+                        rep.size[0],
+                        rep.size[1],
+                        rep.diagnostics.len()
+                    );
+                }
+                Err(e) => eprintln!("[error] {e}"),
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
 
@@ -215,6 +480,9 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
     let mut quality = 90u8;
     let mut autofix = false;
     let mut strict = false;
+    let mut open_studio = env::var("PICTA_OPEN")
+        .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
 
     let mut i = 0;
     while i < args.len() {
@@ -257,6 +525,8 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
             }
             "--autofix" => autofix = true,
             "--strict" => strict = true,
+            "--open" => open_studio = true,
+            "--no-open" => open_studio = false,
             s if s.starts_with('-') && s != "-" => return Err(format!("unknown flag '{s}'")),
             s => {
                 if input.is_some() {
@@ -326,7 +596,7 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
             Some(p) => Some(dsl::parse_size_or_preset(p)?),
             None => None,
         };
-        let (report, _) = execute_single_page_pixmap(
+        let (mut report, _) = execute_single_page_pixmap(
             &pages[0],
             &base_dir,
             font_ctx,
@@ -342,6 +612,18 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
                 vars: Some(&vars),
             },
         )?;
+        if open_studio && report.status != "error" {
+            let spec_ref = if input_path != "-" {
+                PathBuf::from(input_path)
+            } else {
+                let sib = out_path.with_extension("picta");
+                let _ = std::fs::write(&sib, &pages[0]);
+                sib
+            };
+            if let Ok(url) = studio::open_or_notify_studio(&spec_ref, Some(&out_path), Some(&pages[0])) {
+                report.studio_url = Some(url);
+            }
+        }
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
         return Ok(());
     }
@@ -815,7 +1097,7 @@ canvas 300x160 #f8fafc
 
         let list = mcp::handle_request(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}), &mut fc)
             .expect("list response");
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
 
         let call = mcp::handle_request(
             &json!({
@@ -1652,5 +1934,152 @@ canvas 520x240 #f8fafc
         assert_eq!(jsonl_rows[1]["title"], "Beta");
         let _ = std::fs::remove_file(&csv_p);
         let _ = std::fs::remove_file(&jsonl_p);
+    }
+
+    #[test]
+    fn ps_compositor_skew_radial_grad_text_darkroom_and_cutout_render_cleanly() {
+        let tmp_key = env::temp_dir().join("picta_test_chroma_key.png");
+        let tmp_mask = env::temp_dir().join("picta_test_mask_img.png");
+
+        // Red circle on solid #00ff00 green screen
+        let mut key_img = image::RgbaImage::from_pixel(120, 120, image::Rgba([0, 255, 0, 255]));
+        for y in 30..90 {
+            for x in 30..90 {
+                key_img.put_pixel(x, y, image::Rgba([210, 30, 35, 255]));
+            }
+        }
+        key_img.save(&tmp_key).unwrap();
+
+        // Grayscale center mask
+        let mut mask_img = image::RgbaImage::from_pixel(120, 120, image::Rgba([0, 0, 0, 255]));
+        for y in 20..100 {
+            for x in 20..100 {
+                mask_img.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+            }
+        }
+        mask_img.save(&tmp_mask).unwrap();
+
+        let dsl = format!(
+            r#"
+canvas 600x400 radial(#1e293b, #07090d, 0.5, 0.5, 0.85)
+  rect @fill bg=radial(#dc262655, #00000000, 0.5, 0.55, 0.6) blend=screen
+  text "01" @center size=220 weight=black skew=-10 scale-x=0.85 color=grad(#ffffff, #94a3b8, 180deg) decorative | glow(16, #ef444466) | chromatic(3, 0)
+  img "{k}" @center w=120 h=120 fit=contain decorative | chroma_key(#00ff00, 0.34, 0.14) | rim_light(#fef08a, top, 8, 0.9)
+  img "{k}" @bottom-left margin=24 w=80 h=80 fit=cover decorative | mask_img("{m}") | motion_blur(15, 10) | halftone(5, 45) | gradient_map(#09090b, #dc2626, #fef3c7)
+  text "CHAMPION" @top-center margin=24 size=36 weight=black skew=-8 color=grad(#ffffff, #cbd5e1, 180deg)
+"#,
+            k = tmp_key.display(),
+            m = tmp_mask.display()
+        );
+        let mut fc = FontCtx::new();
+        let rep = execute_dsl(&dsl, Path::new("."), &mut fc, RunOptions { strict: true, ..RunOptions::default() })
+            .expect("v0.5 compositor render ok");
+        let _ = std::fs::remove_file(&tmp_key);
+        let _ = std::fs::remove_file(&tmp_mask);
+        assert_eq!(rep.status, "ok", "diags: {:?}", rep.diagnostics);
+    }
+
+    #[test]
+    fn adjust_clipping_masks_darkroom_tweak_and_mcp_guardrail() {
+        // 1) Global adjust layer + fill_img text clipping mask + clip-prev + levels/vibrance/sharpen + blend=difference
+        let tmp_img = env::temp_dir().join("picta_test_v06_tex.png");
+        let mut img = image::RgbaImage::new(200, 120);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgba([(x % 255) as u8, ((y * 2) % 255) as u8, 220, 255]);
+        }
+        img.save(&tmp_img).unwrap();
+
+        let dsl = format!(
+            r#"
+canvas 700x400 #0e1116
+  text "PICTA" id=hero @center size=140 font="Helvetica Neue" bold | fill_img("{p}", cover)
+  rect @top-left margin=24 w=60 h=60 r=30 bg=#ffffff decorative
+  img "{p}" @top-left margin=24 w=60 h=60 fit=cover clip-prev decorative
+  text "DIFFERENCE" @bottom-left margin=28 size=16 weight=bold tracking=3 blend=difference color=#f8fafc
+  adjust | vibrance(0.2) | levels(0.02, 1.0, 0.98, 0.03, 0.97) | sharpen(0.5) | grain(0.012)
+"#,
+            p = tmp_img.display()
+        );
+        let mut fc = FontCtx::new();
+        let rep = execute_dsl(&dsl, Path::new("."), &mut fc, RunOptions { strict: true, ..RunOptions::default() })
+            .expect("v0.6 darkroom & clipping render ok");
+        let _ = std::fs::remove_file(&tmp_img);
+        assert_eq!(rep.status, "ok", "diags: {:?}", rep.diagnostics);
+
+        // 2) Surgical tweak preserves comments and patches exact node line
+        let src = "# Keep this comment\ncanvas 600x320 #111111\n  text \"Old\" id=title @top-left margin=20,30 size=32 color=#ffffff\n";
+        let (patched, changes) = workflow::apply_tweaks(
+            src,
+            &[
+                workflow::TweakOp::Set { node_id: "title".into(), prop: "text".into(), value: "New Title".into() },
+                workflow::TweakOp::Set { node_id: "title".into(), prop: "size".into(), value: "48".into() },
+                workflow::TweakOp::Set { node_id: "title".into(), prop: "serif".into(), value: "true".into() },
+                workflow::TweakOp::Nudge { node_id: "title".into(), dx: 12.0, dy: -4.0 },
+            ],
+        )
+        .expect("tweak ok");
+        assert!(patched.starts_with("# Keep this comment\n"));
+        assert!(patched.contains("\"New Title\""));
+        assert!(patched.contains("size=48"));
+        assert!(patched.contains("serif"));
+        assert!(patched.contains("margin=16,30,20,42"));
+        assert_eq!(changes.len(), 4);
+
+        // 3) MCP tweak tool & --root guardrail
+        let mcp_tweak = mcp::handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "tweak",
+                    "arguments": {
+                        "dsl": src,
+                        "sets": [{"node": "title", "prop": "size", "value": "44"}],
+                        "nudges": [{"node": "title", "dx": 10, "dy": 5}]
+                    }
+                }
+            }),
+            &mut fc,
+        )
+        .expect("mcp tweak resp");
+        assert_eq!(mcp_tweak["result"]["isError"], false);
+
+        let root_dir = std::fs::canonicalize(env::temp_dir()).unwrap();
+        let blocked = mcp::handle_request_with_root(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "probe",
+                    "arguments": { "path": "/etc/hosts" }
+                }
+            }),
+            &mut fc,
+            Some(&root_dir),
+        )
+        .expect("mcp guardrail resp");
+        assert_eq!(blocked["result"]["isError"], true);
+        assert!(blocked["result"]["content"][0]["text"].as_str().unwrap().contains("outside allowed MCP --root"));
+
+        // 4) Studio base64 encoder + PNG iTXt picta_dsl metadata roundtrip
+        assert_eq!(studio::base64_encode(b"Picta"), "UGljdGE=");
+        let meta_png = env::temp_dir().join("picta_test_embedded_dsl.png");
+        let meta_dsl = "canvas 320x180 #18181b\n  text \"中文嵌入测试\" @center size=28 color=#ffffff\n";
+        let mrep = execute_dsl(
+            meta_dsl,
+            Path::new("."),
+            &mut fc,
+            RunOptions { output: Some(&meta_png), ..RunOptions::default() },
+        )
+        .expect("png meta save ok");
+        assert_eq!(mrep.status, "ok");
+        // Verify the PNG is still 100% valid for standard decoders AND recovers exact UTF-8 DSL
+        assert_eq!(image::image_dimensions(&meta_png).unwrap(), (320, 180));
+        let raw_png = std::fs::read(&meta_png).unwrap();
+        let extracted = render::extract_png_dsl(&raw_png).expect("must extract embedded picta_dsl");
+        assert_eq!(extracted, meta_dsl.trim_end());
+        let _ = std::fs::remove_file(&meta_png);
     }
 }

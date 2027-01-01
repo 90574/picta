@@ -582,3 +582,315 @@ pub fn build_explore_variants(
         ("04 · Duotone".into(), v4),
     ])
 }
+
+#[derive(Debug, Clone)]
+pub enum TweakOp {
+    Set {
+        node_id: String,
+        prop: String,
+        value: String,
+    },
+    Nudge {
+        node_id: String,
+        dx: f32,
+        dy: f32,
+    },
+}
+
+/// Surgically patch a Picta DSL source string by node ID (preserving formatting, comments,
+/// and all untouched lines). Shared by `picta tweak` CLI, MCP `tweak`, and `picta studio`.
+pub fn apply_tweaks(src: &str, ops: &[TweakOp]) -> Result<(String, Vec<String>), String> {
+    if ops.is_empty() {
+        return Ok((src.to_string(), Vec::new()));
+    }
+    let mut lines: Vec<String> = src.lines().map(str::to_string).collect();
+    let had_trailing_nl = src.ends_with('\n');
+    let mut changes = Vec::new();
+
+    for op in ops {
+        let cur_src = lines.join("\n");
+        let doc = crate::dsl::parse(&cur_src)?;
+        match op {
+            TweakOp::Set { node_id, prop, value } => {
+                let node = find_node_ref(&doc.children, node_id)
+                    .ok_or_else(|| format!("tweak: node '{node_id}' not found"))?;
+                let idx = node.line.saturating_sub(1);
+                if idx >= lines.len() {
+                    return Err(format!("tweak: invalid line {} for '{node_id}'", node.line));
+                }
+                lines[idx] = patch_dsl_line(&lines[idx], prop, value)?;
+                changes.push(format!("{node_id}.{prop}={value}"));
+            }
+            TweakOp::Nudge { node_id, dx, dy } => {
+                let node = find_node_ref(&doc.children, node_id)
+                    .ok_or_else(|| format!("tweak: node '{node_id}' not found"))?;
+                let idx = node.line.saturating_sub(1);
+                if idx >= lines.len() {
+                    return Err(format!("tweak: invalid line {} for '{node_id}'", node.line));
+                }
+                let mut m = node.common.margin;
+                match node.common.anchor {
+                    Some(crate::dsl::Anchor::TopRight | crate::dsl::Anchor::Right | crate::dsl::Anchor::BottomRight) => {
+                        m.right = (m.right - dx).round();
+                    }
+                    _ => {
+                        m.left = (m.left + dx).round();
+                    }
+                }
+                match node.common.anchor {
+                    Some(crate::dsl::Anchor::BottomLeft | crate::dsl::Anchor::BottomCenter | crate::dsl::Anchor::BottomRight) => {
+                        m.bottom = (m.bottom - dy).round();
+                    }
+                    _ => {
+                        m.top = (m.top + dy).round();
+                    }
+                }
+                let val = format!("{},{},{},{}", fmt_num(m.top), fmt_num(m.right), fmt_num(m.bottom), fmt_num(m.left));
+                lines[idx] = patch_dsl_line(&lines[idx], "margin", &val)?;
+                changes.push(format!("{node_id}: nudge({},{}) -> margin={val}", fmt_num(*dx), fmt_num(*dy)));
+            }
+        }
+    }
+
+    let mut out = lines.join("\n");
+    if had_trailing_nl {
+        out.push('\n');
+    }
+    Ok((out, changes))
+}
+
+fn fmt_num(v: f32) -> String {
+    if (v - v.round()).abs() < 0.01 {
+        format!("{}", v.round() as i32)
+    } else {
+        format!("{v:.2}")
+    }
+}
+
+fn find_node_ref<'a>(nodes: &'a [Node], id: &str) -> Option<&'a Node> {
+    for n in nodes {
+        if n.id == id {
+            return Some(n);
+        }
+        if let Some(found) = find_node_ref(&n.children, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn patch_dsl_line(line: &str, prop: &str, value: &str) -> Result<String, String> {
+    let indent_len = line.chars().take_while(|c| *c == ' ').count();
+    let indent = &line[..indent_len];
+    let rest = &line[indent_len..];
+
+    // Split head from pipe filters outside quotes.
+    let (head, tail_pipes) = split_head_and_pipes(rest);
+    let head = head.trim_end();
+
+    if prop == "text" || prop == "content" || prop == "src" {
+        let escaped = value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n");
+        let new_head = replace_first_quoted(head, &escaped)
+            .ok_or_else(|| format!("node line has no quoted literal to update for '{prop}'"))?;
+        return Ok(format!("{indent}{new_head}{tail_pipes}"));
+    }
+
+    if prop == "filter" {
+        let f_trim = value.trim();
+        if f_trim.is_empty() {
+            return Ok(format!("{indent}{head}"));
+        }
+        let fname = f_trim.split('(').next().unwrap_or(f_trim).trim();
+        let mut pipes: Vec<String> = split_pipe_segments(tail_pipes)
+            .into_iter()
+            .filter(|seg| seg.split('(').next().unwrap_or("").trim() != fname)
+            .collect();
+        if !f_trim.starts_with('-') {
+            pipes.push(f_trim.to_string());
+        }
+        let joined = if pipes.is_empty() {
+            String::new()
+        } else {
+            format!(" | {}", pipes.join(" | "))
+        };
+        return Ok(format!("{indent}{head}{joined}"));
+    }
+
+    if prop == "anchor" {
+        let target_tok = if value.starts_with('@') {
+            value.to_string()
+        } else {
+            format!("@{value}")
+        };
+        let new_head = upsert_token(head, |t| t.starts_with('@'), if value.is_empty() { None } else { Some(target_tok) });
+        return Ok(format!("{indent}{new_head}{tail_pipes}"));
+    }
+
+    // Boolean toggle flags (e.g. serif=true / serif=false / bold=true)
+    if matches!(prop, "serif" | "bold" | "light" | "vertical" | "balance" | "fit" | "decorative" | "clip" | "raw" | "clip-prev") {
+        let enable = matches!(value.to_ascii_lowercase().as_str(), "true" | "1" | "on" | "yes" | "");
+        let new_head = upsert_token(head, |t| t == prop, if enable { Some(prop.to_string()) } else { None });
+        return Ok(format!("{indent}{new_head}{tail_pipes}"));
+    }
+
+    let prefix = format!("{prop}=");
+    let replacement = if value.is_empty() || value == "none" && !matches!(prop, "bg") {
+        None
+    } else if value.contains(' ') && !value.starts_with('"') && !value.contains('(') {
+        Some(format!("{prop}=\"{value}\""))
+    } else {
+        Some(format!("{prop}={value}"))
+    };
+    let new_head = upsert_token(head, |t| t.starts_with(&prefix), replacement);
+    Ok(format!("{indent}{new_head}{tail_pipes}"))
+}
+
+fn split_head_and_pipes(s: &str) -> (&str, &str) {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, b) in s.bytes().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = true;
+        } else if b == b'|' {
+            let cut = s[..i].trim_end().len();
+            return (&s[..cut], &s[cut..]);
+        }
+    }
+    (s, "")
+}
+
+fn split_pipe_segments(tail: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, b) in tail.bytes().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = true;
+        } else if b == b'|' {
+            let seg = tail[start..i].trim();
+            if !seg.is_empty() {
+                out.push(seg.to_string());
+            }
+            start = i + 1;
+        }
+    }
+    let last = tail[start..].trim();
+    if !last.is_empty() {
+        out.push(last.to_string());
+    }
+    out
+}
+
+fn replace_first_quoted(s: &str, escaped_inner: &str) -> Option<String> {
+    let start = s.find('"')?;
+    let mut i = start + 1;
+    let bytes = s.as_bytes();
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if esc {
+            esc = false;
+        } else if b == b'\\' {
+            esc = true;
+        } else if b == b'"' {
+            return Some(format!("{}\"{}\"{}", &s[..start], escaped_inner, &s[i + 1..]));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_head_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut paren = 0usize;
+    for ch in s.chars() {
+        if in_quotes {
+            cur.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        if ch.is_whitespace() && paren == 0 {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = true;
+        } else if ch == '(' {
+            paren += 1;
+        } else if ch == ')' && paren > 0 {
+            paren -= 1;
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn upsert_token<F>(head: &str, matches: F, replacement: Option<String>) -> String
+where
+    F: Fn(&str) -> bool,
+{
+    let mut toks = split_head_tokens(head);
+    let mut replaced = false;
+    let mut i = 1usize; // preserve node tag at index 0
+    while i < toks.len() {
+        if matches(&toks[i]) {
+            if let Some(ref rep) = replacement {
+                if !replaced {
+                    toks[i] = rep.clone();
+                    replaced = true;
+                    i += 1;
+                } else {
+                    toks.remove(i);
+                }
+            } else {
+                toks.remove(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    if !replaced {
+        if let Some(rep) = replacement {
+            toks.push(rep);
+        }
+    }
+    toks.join(" ")
+}

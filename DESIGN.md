@@ -1,4 +1,4 @@
-# Picta — Design Spec (v0.4)
+# Picta — Design Spec (v0.6)
 
 A zero-dependency, pure-Rust 2D composition & layout engine built for AI agents.
 
@@ -32,24 +32,27 @@ canvas 1200x630 #0f172a
   img "badge.png" @bottom-right margin=24 w=96 | round(12)
 ```
 
-### Primitives (10)
+### Primitives (11)
 
 | Node | Positional Args | Key Properties |
 | :--- | :--- | :--- |
-| `canvas` | `WxH\|preset` `[#bg\|grad(...)]` | Root node (required, line 1). Accepts `WxH` or presets (`og`, `xhs`, `bili`, `square`, `story`, `poster`, `portrait`, `wechat`, `banner`, `a4`). Default bg `#00000000`. Supports linear gradient `grad(#a,#b[,angle])`. Multiple pages may be separated by `---` or repeated top-level `canvas` lines, sharing top-level `let key = value` variables. |
-| `col` / `row` | — | `pad` (`N` or `V,H`), `gap`, `align` (`start\|center\|end`), `justify` (`start\|center\|end\|between`), `w`, `h`, `max-w`, `max-h` (px or `%`), `grow`, `bg` (`#hex` or `grad(...)`), `r`, `border` (`#color[:width]`), `clip`, `blend`, `rotate`, `@anchor`, `margin`, `id` |
+| `canvas` | `WxH\|preset` `[#bg\|grad(...)\|radial(...)]` | Root node (required, line 1). Accepts `WxH` or presets (`og`, `xhs`, `bili`, `square`, `story`, `poster`, `portrait`, `wechat`, `banner`, `a4`). Default bg `#00000000`. Supports linear `grad(#a,#b[,angle])` and radial spotlight `radial(#center,#edge[,cx,cy,r])`. Multiple pages may be separated by `---` or repeated top-level `canvas` lines, sharing top-level `let key = value` variables. |
+| `col` / `row` | — | `pad` (`N` or `V,H`), `gap`, `align` (`start\|center\|end`), `justify` (`start\|center\|end\|between`), `w`, `h`, `max-w`, `max-h` (px or `%`), `grow`, `bg` (`#hex`, `grad(...)`, `radial(...)`), `r`, `border` (`#color[:width]`), `clip`, `blend`, `rotate`, `skew`, `scale-x`, `decorative`, `clip-prev`, `@anchor`, `margin`, `id` |
 | `rect` | — | Same box/container props as `col` (acts as single-column box container if it has children). |
-| `img` | `"path"` | `fit` (`cover\|contain\|fill`), `focus` (`auto\|center\|top\|bottom\|left\|right`), `w`, `h`, `blend`, `rotate`, `@anchor`, `margin`, `id`, plus `|` filters. |
-| `text` | `"content"` | `size` (default `24`), `fit` / `min-size` (auto-shrink to fit `max-w`/`max-h`), `balance` (even line widths), `vertical` (traditional right-to-left vertical CJK columns with vertical punctuation), `pangu` (default on; automatic `0.18em` CJK-Latin/digit spacing; opt out with `raw`), `color` (`#hex` or `auto`), `accent` (`#hex` for `**重点**`), `mark` (`#hex` for `==高亮==`), `stroke=#hex[:width]` / `outline[=#hex[:width]]` (stroked or hollow display typography), `weight` (`thin\|light\|regular\|medium\|semibold\|bold\|black`, shorthands `light`/`bold`), `serif` (auto-selects OS serif / CJK Songti), `tracking` (`px` or `em`), `align` (`left\|center\|right`), `font`, `line-height`, `blend`, `rotate`, `w`, `max-w`, `max-h`, `@anchor`, `margin`, `id`. |
+| `img` | `"path"` | `fit` (`cover\|contain\|fill`), `focus` (`auto\|center\|top\|bottom\|left\|right`), `w`, `h`, `blend`, `rotate`, `skew`, `scale-x`, `decorative`, `clip-prev`, `@anchor`, `margin`, `id`, plus `|` filters. |
+| `text` | `"content"` | `size` (default `24`), `fit` / `min-size`, `balance`, `vertical`, `pangu` (default on; opt out with `raw`), `color` (`#hex`, `grad(...)`, or `auto`), `accent`, `mark`, `stroke=#hex[:width]` / `outline[=#hex[:width]]`, `weight`, `serif`, `tracking`, `align`, `font`, `line-height`, `blend`, `rotate`, `skew`, `scale-x`, `decorative`, `clip-prev`, `w`, `max-w`, `max-h`, `@anchor`, `margin`, `id`. |
 | `icon` | `<name>` or `path="M..."` | 30 built-in 24×24 Lucide-style monochrome vector icons (plus custom SVG path `M/L/H/V/Q/C/Z`). Props: `size`, `color` (`#hex` or `auto`), `stroke`, `fill`, `blend`, `rotate`, `@anchor`, `margin`, `id`. |
 | `sparkline` | `v1,v2,...` | Minimal vector trend chart. Props: `w`, `h`, `color`, `fill`, `stroke`, `smooth`, `dots`, `blend`, `rotate`, `@anchor`, `margin`, `id`. |
 | `bar` | `0..1 \| N% \| A/B` | Horizontal progress / comparison bar. Props: `w`, `h`, `color` (`#hex` or `grad(...)`), `track`, `r`, `blend`, `rotate`, `@anchor`, `margin`, `id`. |
 | `qr` | `"payload"` | Pure-Rust ISO/IEC 18004 scannable QR Code (Byte mode, EC Level M, V1..V10). Props: `size` (default `120`), `color`, `bg` (`#hex\|none`), `dots`, `quiet` (default `2`), `r`, `blend`, `rotate`, `@anchor`, `margin`, `id`. |
 | `seal` | `"印文"` | Traditional square chop stamp (1–4 chars in classic right-to-left vertical order). Props: `size` (default `56`), `color` (default `#b83220eb`), `style=baiwen\|zhuwen` (shorthands `baiwen`/`zhuwen`), `r`, `rough`/`clean`, `blend`, `rotate`, `@anchor`, `margin`, `id`. |
+| `adjust` | — | Non-destructive global adjustment layer: applies its `|` filter pipe directly onto all previously composited layers (`levels`, `vibrance`, `contrast`, `warmth`, `sharpen`, `grain`, etc.). |
 
-### Layer Blending & Rotation (Any Node)
-- `blend=normal|multiply|screen|overlay|soft-light` — native `tiny-skia` compositing mode (e.g. `multiply` ink onto paper, `screen` light onto dark photo).
-- `rotate=<deg>` — smooth bilinear rotation around node center (e.g. `rotate=90` vertical folio).
+### Layer Blending, Transforms, Clipping & Depth Layers (Any Node)
+- `blend=normal|multiply|screen|overlay|soft-light|darken|lighten|color-dodge|color-burn|hard-light|difference` — 11 native `tiny-skia` compositing modes.
+- `rotate=<deg>` / `skew=<deg>` / `scale-x=<factor>` — center-pivot bilinear rotation, kinetic slant (`skew=-10`), and condensed/extended display scaling (`scale-x=0.85`).
+- `clip-prev` — clips this node to the alpha silhouette of the immediately preceding sibling (Photoshop `Alt+Click` clipping mask).
+- `decorative` — marks intentional edge-bleeding background typography, lighting blobs, or cutout depth layers so the Visual Oracle excludes them from foreground `clipping`/`overlap`/`tight_edge`/`low_whitespace` checks.
 
 ### Templates & Multi-Page Documents
 - Top-level `let key = value` declares defaults; `{{key}}` and `{{key|default}}` expand before `palette(...)` resolution, overridable by `--var key=value`, batch rows, or MCP `vars`.
@@ -78,8 +81,17 @@ Applied left-to-right to the node's rasterized bitmap (`img`, `rect`, `col`/`row
 - `grain([strength])` — deterministic subtle film grain (default `0.035`)
 - `duotone(#dark, #light)` — maps luminance between two ink tones
 - `vignette([strength])` — smooth radial lens darkening (default `0.45`)
-- `contrast(factor)` / `saturate(factor)` / `warmth(-1..1)` — photographic darkroom color grading
+- `contrast(factor)` / `saturate(factor)` / `warmth(-1..1)` / `vibrance(-1..1)` / `levels(black, gamma, white[, out_b, out_w])` / `sharpen([amount])` — photographic darkroom color grading & USM sharpening
+- `fill_img("photo.jpg"[, cover|contain|fill])` — fills any node's alpha silhouette (e.g. giant display text) with a photograph/texture clipping mask
 - `mask(circle|arch|pill)` — geometric alpha masking
+- `mask_img("mask.png"[, invert])` — modulates alpha using an external grayscale/alpha depth or cutout mask
+- `chroma_key(#hex[, tolerance[, feather]])` — edge-feathered chroma-key subject extraction with spill suppression
+- `rim_light(#hex[, left|right|top|bottom|all[, width[, strength]]])` — directional silhouette rim lighting (Screen blended) to seat cutouts into backdrop light
+- `motion_blur(angle, dist)` — directional linear speed blur
+- `chromatic([dx[, dy]])` — RGB chromatic aberration lens shift
+- `halftone([cell[, angle]])` — graphic print halftone dot screen
+- `gradient_map(#dark, #mid, #light)` — multi-stop luminance color grading
+- `glow([radius[, #hex]])` — silhouette-accurate additive outer glow (Screen blended behind text or cutouts)
 - `frame(mac|browser|phone[, #bg])` — restrained device/window bezel framing for screenshots
 - `scrim(auto|0..1)` — paints minimum contrasting rounded pill behind `text` when WCAG contrast falls short
 
@@ -117,11 +129,12 @@ Single crate, flat `src/` layout:
 - `src/layout.rs` — AST → `taffy` tree + `@anchor`/`@auto*` overlay solver → resolved `Rect`s
 - `src/probe.rs` — palette extraction, `palette()` resolver, saliency crop, energy map, `--scaffold`
 - `src/qr.rs` — pure-Rust ISO/IEC 18004 QR Code encoder (Byte mode, EC Level M, V1..V10)
-- `src/workflow.rs` — template variables, multi-page splitting, batch CSV/JSONL, contact sheets, `explore`, `--autofix`
+- `src/studio.rs` + `src/studio.html` — zero-dep `std::net::TcpListener` local HTTP server + embedded interactive browser studio
+- `src/workflow.rs` — template variables, multi-page splitting, batch CSV/JSONL, contact sheets, `explore`, `--autofix`, surgical `tweak`
 - `src/render.rs` — `tiny-skia` painter + darkroom/mask/frame pipe filters + QR/seal/infographic primitives + debug overlay
 - `src/oracle.rs` — 12 deterministic Visual & Aesthetic checks + quantitative fix report
-- `src/mcp.rs` — synchronous stdio JSON-RPC 2.0 MCP server (`render`, `inspect`, `probe`, `explore`)
-- `src/main.rs` — CLI entrypoint (`render`, `inspect`, `probe`, `batch`, `explore`, `mcp`)
+- `src/mcp.rs` — synchronous stdio JSON-RPC 2.0 MCP server (`render`, `inspect`, `probe`, `explore`, `tweak`) with optional `--root` directory sandbox
+- `src/main.rs` — CLI entrypoint (`render`, `inspect`, `probe`, `tweak`, `watch`, `studio`, `batch`, `explore`, `mcp`)
 
 ---
 
@@ -168,20 +181,24 @@ Returns compact JSON (`status`: `"ok" | "warning" | "error"`):
 
 ### CLI
 ```bash
-picta render spec.picta -o out.png [--debug dbg.png] [--presets og,xhs,square] [--var k=v] [--scale 2] [--quality 85] [--autofix] [--contact-sheet sheet.png] [--strict]
+picta render spec.picta -o out.png [--open] [--debug dbg.png] [--presets og,xhs,square] [--var k=v] [--scale 2] [--quality 85] [--autofix] [--contact-sheet sheet.png] [--strict]
 picta inspect spec.picta [--preset og] [--var k=v] [--scale 2] [--autofix] [--strict]
 picta probe photo.jpg [--scaffold[=auto|vertical|cinema]]
+picta tweak spec.picta --set text#4.size=96 --nudge text#4=0,16 [-i] [-o out.png] [--strict]
+picta watch spec.picta -o out.png [--preset og] [--scale 1] [--strict]
+picta studio spec.picta|out.png [--port 7331] [--output out.png] [--idle-minutes 30] [--no-open]
 picta batch template.picta --data rows.jsonl --out-dir out/ [--pattern "{_index}.jpg"] [--scale 2] [--quality 85] [--autofix] [--contact-sheet sheet.png]
 picta explore photo.jpg --title "Headline" [--subtitle "..."] -o sheet.png [--preset poster]
-picta mcp
+picta mcp [--root <dir>]
 ```
 Passing `-` reads DSL from stdin.
 
-### MCP Tools (4 tools, minimal schema)
+### MCP Tools (5 tools, minimal schema)
 - `render`: `{ dsl, output, debug_output?, base_dir?, preset?, vars?, scale?, quality?, autofix?, strict? }` → renders PNG/JPG/WebP, returns diagnostic JSON.
 - `inspect`: `{ dsl, base_dir?, preset?, vars?, scale?, autofix?, strict? }` → validates DSL, computes layout & runs oracle in-memory.
 - `probe`: `{ path, base_dir?, scaffold? }` → analyzes an existing image deterministically without vision tokens.
 - `explore`: `{ path, title, subtitle?, output, base_dir?, preset?, quality? }` → renders 4 distinct poster directions into a numbered 2×2 contact sheet and returns all 4 editable DSLs.
+- `tweak`: `{ dsl, sets?, nudges?, output?, base_dir?, preset?, strict? }` → surgically updates properties or nudges positions by node ID without regenerating the full DSL.
 
 ---
 

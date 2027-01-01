@@ -6,7 +6,7 @@ use image::{imageops::FilterType, DynamicImage, ImageBuffer, Rgba, RgbaImage};
 use tiny_skia::{
     BlendMode, Color as SkColor, FillRule, FilterQuality, GradientStop, LineCap, LineJoin,
     LinearGradient, Paint, Path as SkPath, PathBuilder, Pixmap, PixmapPaint, Point,
-    PremultipliedColorU8, SpreadMode, Stroke, Transform,
+    PremultipliedColorU8, RadialGradient, SpreadMode, Stroke, Transform,
 };
 
 use crate::dsl::{
@@ -43,7 +43,7 @@ pub fn render(
     let canvas_rect = RectF { x: 0.0, y: 0.0, w: doc.width as f32, h: doc.height as f32 };
     match &doc.background {
         Background::Solid(c) => pixmap.fill(to_sk_color(*c)),
-        Background::LinearGrad { .. } => {
+        Background::LinearGrad { .. } | Background::RadialGrad { .. } => {
             if let Some(path) = rounded_rect_path(0.0, 0.0, canvas_rect.w, canvas_rect.h, 0.0) {
                 fill_background(&mut pixmap, &path, &doc.background, canvas_rect);
             }
@@ -51,11 +51,67 @@ pub fn render(
     }
 
     let mut text_samples = Vec::new();
-    for node in nodes {
-        paint_node(&mut pixmap, node, font_ctx, base_dir, &mut text_samples)?;
-    }
+    paint_sibling_list(&mut pixmap, nodes, 0.0, 0.0, font_ctx, base_dir, &mut text_samples)?;
 
     Ok(RenderOutput { pixmap, text_samples })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_sibling_list(
+    target: &mut Pixmap,
+    nodes: &[ResolvedNode],
+    dx: f32,
+    dy: f32,
+    font_ctx: &mut FontCtx,
+    base_dir: &Path,
+    text_samples: &mut Vec<TextSample>,
+) -> Result<(), String> {
+    let mut prev_mask: Option<Pixmap> = None;
+    for (idx, child) in nodes.iter().enumerate() {
+        let next_clips_this = nodes
+            .get(idx + 1)
+            .map(|n| n.node.common.clip_prev)
+            .unwrap_or(false);
+        let clip_mask = if child.node.common.clip_prev {
+            prev_mask.take()
+        } else {
+            prev_mask = None;
+            None
+        };
+
+        let mut shifted_owned;
+        let node_ref = if dx == 0.0 && dy == 0.0 {
+            child
+        } else {
+            shifted_owned = child.clone();
+            shift_resolved(&mut shifted_owned, dx, dy);
+            &shifted_owned
+        };
+
+        if let Some(mask_pm) = clip_mask {
+            let mut clipped = Pixmap::new(target.width(), target.height())
+                .ok_or("failed allocating clip-prev surface")?;
+            paint_node(&mut clipped, node_ref, font_ctx, base_dir, text_samples)?;
+            let mut mp = PixmapPaint::default();
+            mp.blend_mode = BlendMode::DestinationIn;
+            clipped.draw_pixmap(0, 0, mask_pm.as_ref(), &mp, Transform::identity(), None);
+            let mut cp = PixmapPaint::default();
+            cp.blend_mode = to_blend_mode(node_ref.node.common.blend);
+            target.draw_pixmap(0, 0, clipped.as_ref(), &cp, Transform::identity(), None);
+            if next_clips_this {
+                prev_mask = Some(mask_pm);
+            }
+        } else if next_clips_this {
+            let mut capture = Pixmap::new(target.width(), target.height())
+                .ok_or("failed allocating clip-prev capture surface")?;
+            paint_node(&mut capture, node_ref, font_ctx, base_dir, text_samples)?;
+            target.draw_pixmap(0, 0, capture.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            prev_mask = Some(capture);
+        } else {
+            paint_node(target, node_ref, font_ctx, base_dir, text_samples)?;
+        }
+    }
+    Ok(())
 }
 
 fn paint_node(
@@ -65,6 +121,14 @@ fn paint_node(
     base_dir: &Path,
     text_samples: &mut Vec<TextSample>,
 ) -> Result<(), String> {
+    // Non-destructive adjustment layer: applies its filter pipe directly onto the composited canvas.
+    if matches!(rnode.node.kind, NodeKind::Adjust) {
+        for f in &rnode.node.common.filters {
+            apply_filter(target, f, base_dir)?;
+        }
+        return Ok(());
+    }
+
     let rect = rnode.rect;
     if rect.w < 0.5 || rect.h < 0.5 {
         return Ok(());
@@ -103,17 +167,25 @@ fn paint_node(
         NodeKind::Col(bp) | NodeKind::Row(bp) | NodeKind::Rect(bp) if bp.clip => Some(bp.radius),
         _ => None,
     };
+    let has_glow = rnode
+        .node
+        .common
+        .filters
+        .iter()
+        .any(|f| matches!(f, Filter::Glow { .. }));
     let has_post_filters = rnode
         .node
         .common
         .filters
         .iter()
-        .any(|f| !matches!(f, Filter::Scrim(_) | Filter::Glass(_) | Filter::Shadow { .. }));
+        .any(|f| !matches!(f, Filter::Scrim(_) | Filter::Glass(_) | Filter::Shadow { .. } | Filter::Glow { .. }));
     let blend_mode = to_blend_mode(rnode.node.common.blend);
     let rotate_deg = rnode.node.common.rotate;
-    let has_rotate = rotate_deg.abs() > 0.01;
+    let skew_deg = rnode.node.common.skew;
+    let scale_x = rnode.node.common.scale_x;
+    let has_transform = rotate_deg.abs() > 0.01 || skew_deg.abs() > 0.01 || (scale_x - 1.0).abs() > 0.005;
     let has_blend = rnode.node.common.blend != BlendKind::Normal;
-    let needs_offscreen = has_post_filters || box_clip.is_some() || has_blend || has_rotate;
+    let needs_offscreen = has_post_filters || has_glow || box_clip.is_some() || has_blend || has_transform;
     if needs_offscreen {
         let lw = rect.w.ceil().max(1.0) as u32;
         let lh = rect.h.ceil().max(1.0) as u32;
@@ -121,18 +193,43 @@ fn paint_node(
             .ok_or_else(|| format!("failed allocating offscreen surface for '{}'", rnode.id))?;
         paint_node_inner(&mut local, rnode, -rect.x, -rect.y, font_ctx, base_dir, text_samples, Some(target))?;
         if let Some(radius) = box_clip {
-            apply_filter(&mut local, &Filter::Round(radius))?;
+            apply_filter(&mut local, &Filter::Round(radius), base_dir)?;
         }
         for f in &rnode.node.common.filters {
-            apply_filter(&mut local, f)?;
+            apply_filter(&mut local, f, base_dir)?;
         }
+
+        // Combined center-pivot transform: scale_x -> skew -> rotate -> translate.
+        let cx = rect.x + rect.w * 0.5;
+        let cy = rect.y + rect.h * 0.5;
+        let mut tf = Transform::from_translate(rect.x, rect.y);
+        if (scale_x - 1.0).abs() > 0.005 {
+            tf = tf
+                .post_translate(-cx, -cy)
+                .post_scale(scale_x, 1.0)
+                .post_translate(cx, cy);
+        }
+        if skew_deg.abs() > 0.01 {
+            let kx = skew_deg.to_radians().tan();
+            tf = tf
+                .post_translate(-cx, -cy)
+                .post_concat(Transform::from_skew(kx, 0.0))
+                .post_translate(cx, cy);
+        }
+        if rotate_deg.abs() > 0.01 {
+            tf = tf.post_rotate_at(rotate_deg, cx, cy);
+        }
+
+        for f in &rnode.node.common.filters {
+            if let Filter::Glow { radius, color } = *f {
+                paint_silhouette_glow(target, &local, rect, radius, color, tf, has_transform)?;
+            }
+        }
+
         let mut paint = PixmapPaint::default();
         paint.blend_mode = blend_mode;
-        if has_rotate {
+        if has_transform {
             paint.quality = FilterQuality::Bilinear;
-            let cx = rect.x + rect.w * 0.5;
-            let cy = rect.y + rect.h * 0.5;
-            let tf = Transform::from_translate(rect.x, rect.y).post_rotate_at(rotate_deg, cx, cy);
             target.draw_pixmap(0, 0, local.as_ref(), &paint, tf, None);
         } else {
             target.draw_pixmap(
@@ -170,15 +267,7 @@ fn paint_node_inner(
     match &rnode.node.kind {
         NodeKind::Col(bp) | NodeKind::Row(bp) | NodeKind::Rect(bp) => {
             draw_box(target, x, y, w, h, bp);
-            for child in &rnode.children {
-                if dx == 0.0 && dy == 0.0 {
-                    paint_node(target, child, font_ctx, base_dir, text_samples)?;
-                } else {
-                    let mut shifted = child.clone();
-                    shift_resolved(&mut shifted, dx, dy);
-                    paint_node(target, &shifted, font_ctx, base_dir, text_samples)?;
-                }
-            }
+            paint_sibling_list(target, &rnode.children, dx, dy, font_ctx, base_dir, text_samples)?;
         }
         NodeKind::Img { src, fit, focus } => {
             let p = resolve_path(base_dir, src);
@@ -221,9 +310,13 @@ fn paint_node_inner(
                 RectF { x, y, w, h },
                 backdrop_ref.map(|bg| (bg, rnode.rect)),
             );
-            let resolved_color = match *color {
-                TextColor::Fixed(c) => c,
-                TextColor::Auto => pick_auto_text_color(backdrop_lum),
+            let (resolved_color, text_grad) = match color {
+                TextColor::Fixed(c) => (*c, None),
+                TextColor::Grad { colors, angle_deg } => {
+                    let rep = colors.first().copied().unwrap_or(Color::WHITE);
+                    (rep, Some((colors.as_slice(), *angle_deg)))
+                }
+                TextColor::Auto => (pick_auto_text_color(backdrop_lum), None),
             };
 
             // Optional `| scrim(auto)` / `| scrim(0.5)` paints a rounded backdrop pill behind text
@@ -287,13 +380,15 @@ fn paint_node_inner(
                 }
             }
 
-            text_samples.push(TextSample {
-                node_id: rnode.id.clone(),
-                color: resolved_color,
-                size: *size,
-                bold: weight.is_bold(),
-                backdrop_luminance: backdrop_lum,
-            });
+            if !rnode.node.common.decorative {
+                text_samples.push(TextSample {
+                    node_id: rnode.id.clone(),
+                    color: resolved_color,
+                    size: *size,
+                    bold: weight.is_bold(),
+                    backdrop_luminance: backdrop_lum,
+                });
+            }
 
             let ts = TextStyle {
                 size: *size,
@@ -421,6 +516,7 @@ fn paint_node_inner(
                     w,
                     h,
                     ct_col,
+                    text_grad,
                     stroke_col,
                     stroke_w,
                     *outline_only,
@@ -443,13 +539,26 @@ fn paint_node_inner(
                             phys.cache_key,
                             glyph_color,
                             |px, py, c| {
+                                let lx = (phys.x + px) as f32;
+                                let ly = (run.line_y as i32 + phys.y + py) as f32;
+                                let shaded = if g.color_opt.is_none() {
+                                    if let Some((cols, ang)) = text_grad {
+                                        let gc = sample_linear_grad(cols, ang, lx, ly, w, h);
+                                        let a = ((c.a() as f32) * (gc.a as f32 / 255.0)).round().clamp(0.0, 255.0) as u8;
+                                        CtColor::rgba(gc.r, gc.g, gc.b, a)
+                                    } else {
+                                        c
+                                    }
+                                } else {
+                                    c
+                                };
                                 blend_glyph_pixel(
                                     pixels,
                                     tw,
                                     th,
                                     ox + phys.x + px,
                                     oy + run.line_y as i32 + phys.y + py,
-                                    c,
+                                    shaded,
                                 );
                             },
                         );
@@ -458,8 +567,9 @@ fn paint_node_inner(
             }
         }
         NodeKind::Icon { path, color, stroke, fill, .. } => {
-            let resolved_color = match *color {
-                TextColor::Fixed(c) => c,
+            let resolved_color = match color {
+                TextColor::Fixed(c) => *c,
+                TextColor::Grad { colors, .. } => colors.first().copied().unwrap_or(Color::WHITE),
                 TextColor::Auto => {
                     let lum = sample_backdrop_luminance(
                         target,
@@ -509,6 +619,7 @@ fn paint_node_inner(
         NodeKind::Seal { content, color, style, radius, rough, .. } => {
             draw_seal(target, RectF { x, y, w, h }, content, *color, *style, *radius, *rough, font_ctx)?;
         }
+        NodeKind::Adjust => {}
     }
 
     Ok(())
@@ -524,6 +635,7 @@ fn draw_stroked_text(
     w: f32,
     h: f32,
     fill_col: CtColor,
+    text_grad: Option<(&[Color], f32)>,
     stroke_col: Color,
     stroke_w: f32,
     outline_only: bool,
@@ -637,13 +749,26 @@ fn draw_stroked_text(
                     phys.cache_key,
                     glyph_color,
                     |px, py, c| {
+                        let lx = (phys.x + px) as f32;
+                        let ly = (run.line_y as i32 + phys.y + py) as f32;
+                        let shaded = if g.color_opt.is_none() {
+                            if let Some((cols, ang)) = text_grad {
+                                let gc = sample_linear_grad(cols, ang, lx, ly, w, h);
+                                let a = ((c.a() as f32) * (gc.a as f32 / 255.0)).round().clamp(0.0, 255.0) as u8;
+                                CtColor::rgba(gc.r, gc.g, gc.b, a)
+                            } else {
+                                c
+                            }
+                        } else {
+                            c
+                        };
                         blend_glyph_pixel(
                             pixels,
                             tw,
                             th,
                             ox + phys.x + px,
                             oy + run.line_y as i32 + phys.y + py,
-                            c,
+                            shaded,
                         );
                     },
                 );
@@ -1081,8 +1206,103 @@ fn fill_background(target: &mut Pixmap, path: &SkPath, bg: &Background, rect: Re
                 paint.set_color(to_sk_color(*first));
             }
         }
+        Background::RadialGrad { colors, cx, cy, radius } => {
+            let center = Point::from_xy(rect.x + rect.w * cx, rect.y + rect.h * cy);
+            let r_px = (rect.w.max(rect.h) * radius).max(1.0);
+            let denom = (colors.len().saturating_sub(1)).max(1) as f32;
+            let stops: Vec<GradientStop> = colors
+                .iter()
+                .enumerate()
+                .map(|(i, c)| GradientStop::new(i as f32 / denom, to_sk_color(*c)))
+                .collect();
+            if let Some(shader) = RadialGradient::new(center, center, r_px, stops, SpreadMode::Pad, Transform::identity()) {
+                paint.shader = shader;
+            } else if let Some(first) = colors.first() {
+                paint.set_color(to_sk_color(*first));
+            }
+        }
     }
     target.fill_path(path, &paint, FillRule::Winding, Transform::identity(), None);
+}
+
+fn sample_linear_grad(colors: &[Color], angle_deg: f32, x: f32, y: f32, w: f32, h: f32) -> Color {
+    if colors.is_empty() {
+        return Color::WHITE;
+    }
+    if colors.len() == 1 {
+        return colors[0];
+    }
+    let rad = angle_deg.to_radians();
+    let dx = rad.sin();
+    let dy = -rad.cos();
+    let half = (w * dx.abs() + h * dy.abs()).max(1.0) * 0.5;
+    let proj = (x - w * 0.5) * dx + (y - h * 0.5) * dy;
+    let t = ((proj + half) / (2.0 * half)).clamp(0.0, 1.0);
+    sample_color_stops(colors, t)
+}
+
+fn sample_color_stops(colors: &[Color], t: f32) -> Color {
+    if colors.is_empty() {
+        return Color::WHITE;
+    }
+    if colors.len() == 1 {
+        return colors[0];
+    }
+    let scaled = t.clamp(0.0, 1.0) * (colors.len() - 1) as f32;
+    let idx = (scaled.floor() as usize).min(colors.len() - 2);
+    let frac = scaled - idx as f32;
+    let a = colors[idx];
+    let b = colors[idx + 1];
+    Color {
+        r: (a.r as f32 * (1.0 - frac) + b.r as f32 * frac).round().clamp(0.0, 255.0) as u8,
+        g: (a.g as f32 * (1.0 - frac) + b.g as f32 * frac).round().clamp(0.0, 255.0) as u8,
+        b: (a.b as f32 * (1.0 - frac) + b.b as f32 * frac).round().clamp(0.0, 255.0) as u8,
+        a: (a.a as f32 * (1.0 - frac) + b.a as f32 * frac).round().clamp(0.0, 255.0) as u8,
+    }
+}
+
+fn paint_silhouette_glow(
+    target: &mut Pixmap,
+    local: &Pixmap,
+    rect: RectF,
+    radius: f32,
+    color: Color,
+    tf: Transform,
+    has_transform: bool,
+) -> Result<(), String> {
+    let pad = (radius * 2.2).ceil().max(4.0) as u32;
+    let gw = local.width() + pad * 2;
+    let gh = local.height() + pad * 2;
+    let mut glow_img = RgbaImage::from_pixel(gw, gh, Rgba([0, 0, 0, 0]));
+    let ca = color.a as f32 / 255.0;
+    for y in 0..local.height() {
+        for x in 0..local.width() {
+            let p = local.pixels()[(y * local.width() + x) as usize];
+            if p.alpha() > 0 {
+                let a = (p.alpha() as f32 * ca).round().clamp(0.0, 255.0) as u8;
+                glow_img.put_pixel(x + pad, y + pad, Rgba([color.r, color.g, color.b, a]));
+            }
+        }
+    }
+    let blurred = image::imageops::blur(&glow_img, radius);
+    let glow_pm = rgba_to_pixmap(&blurred)?;
+    let mut paint = PixmapPaint::default();
+    paint.blend_mode = BlendMode::Screen;
+    if has_transform {
+        paint.quality = FilterQuality::Bilinear;
+        let gtf = tf.pre_translate(-(pad as f32), -(pad as f32));
+        target.draw_pixmap(0, 0, glow_pm.as_ref(), &paint, gtf, None);
+    } else {
+        target.draw_pixmap(
+            rect.x.round() as i32 - pad as i32,
+            rect.y.round() as i32 - pad as i32,
+            glow_pm.as_ref(),
+            &paint,
+            Transform::identity(),
+            None,
+        );
+    }
+    Ok(())
 }
 
 fn paint_shadow(
@@ -1174,7 +1394,7 @@ fn paint_glass(target: &mut Pixmap, rect: RectF, radius: f32, blur_radius: f32) 
     let sliced = image::imageops::crop_imm(&blurred, sx, sy, sw, sh).to_image();
     let mut glass_pm = rgba_to_pixmap(&sliced)?;
     if radius > 0.01 {
-        apply_filter(&mut glass_pm, &Filter::Round(radius))?;
+        apply_filter(&mut glass_pm, &Filter::Round(radius), Path::new("."))?;
     }
     target.draw_pixmap(
         rx.max(0),
@@ -1263,9 +1483,10 @@ fn fit_image(src: &RgbaImage, tw: u32, th: u32, fit: Fit, focus: Focus) -> RgbaI
     }
 }
 
-fn apply_filter(pm: &mut Pixmap, filter: &Filter) -> Result<(), String> {
-    match *filter {
+fn apply_filter(pm: &mut Pixmap, filter: &Filter, base_dir: &Path) -> Result<(), String> {
+    match filter {
         Filter::Blur(radius) => {
+            let radius = *radius;
             if radius > 0.1 {
                 let rgba = pixmap_to_rgba(pm);
                 let blurred = image::imageops::blur(&rgba, radius);
@@ -1273,6 +1494,7 @@ fn apply_filter(pm: &mut Pixmap, filter: &Filter) -> Result<(), String> {
             }
         }
         Filter::Dim(factor) => {
+            let factor = *factor;
             let keep = 1.0 - factor;
             for p in pm.pixels_mut() {
                 let r = (p.red() as f32 * keep).round() as u8;
@@ -1285,6 +1507,7 @@ fn apply_filter(pm: &mut Pixmap, filter: &Filter) -> Result<(), String> {
             }
         }
         Filter::Tint(c, factor) => {
+            let (c, factor) = (*c, *factor);
             let keep = 1.0 - factor;
             for p in pm.pixels_mut() {
                 let a = p.alpha();
@@ -1301,6 +1524,7 @@ fn apply_filter(pm: &mut Pixmap, filter: &Filter) -> Result<(), String> {
             }
         }
         Filter::Opacity(factor) => {
+            let factor = *factor;
             for p in pm.pixels_mut() {
                 let a = (p.alpha() as f32 * factor).round() as u8;
                 let r = (p.red() as f32 * factor).round().min(a as f32) as u8;
@@ -1312,6 +1536,7 @@ fn apply_filter(pm: &mut Pixmap, filter: &Filter) -> Result<(), String> {
             }
         }
         Filter::Round(radius) => {
+            let radius = *radius;
             let w = pm.width();
             let h = pm.height();
             let mut mask = Pixmap::new(w, h).ok_or("failed allocating round mask")?;
@@ -1337,6 +1562,7 @@ fn apply_filter(pm: &mut Pixmap, filter: &Filter) -> Result<(), String> {
             }
         }
         Filter::Fade { dir, span, color } => {
+            let (dir, span, color) = (*dir, *span, *color);
             let w = pm.width().max(1) as f32;
             let h = pm.height().max(1) as f32;
             let pw = pm.width() as usize;
@@ -1386,6 +1612,7 @@ fn apply_filter(pm: &mut Pixmap, filter: &Filter) -> Result<(), String> {
             }
         }
         Filter::Grain(strength) => {
+            let strength = *strength;
             if strength > 0.0001 {
                 let pw = pm.width();
                 let amp = strength * 255.0;
@@ -1410,6 +1637,7 @@ fn apply_filter(pm: &mut Pixmap, filter: &Filter) -> Result<(), String> {
             }
         }
         Filter::Duotone(dark, light) => {
+            let (dark, light) = (*dark, *light);
             for p in pm.pixels_mut() {
                 let a = p.alpha();
                 if a == 0 {
@@ -1429,6 +1657,7 @@ fn apply_filter(pm: &mut Pixmap, filter: &Filter) -> Result<(), String> {
             }
         }
         Filter::Vignette(strength) => {
+            let strength = *strength;
             let w = pm.width().max(1) as f32;
             let h = pm.height().max(1) as f32;
             let pw = pm.width() as usize;
@@ -1454,6 +1683,7 @@ fn apply_filter(pm: &mut Pixmap, filter: &Filter) -> Result<(), String> {
             }
         }
         Filter::Contrast(factor) => {
+            let factor = *factor;
             for p in pm.pixels_mut() {
                 let a = p.alpha();
                 if a == 0 {
@@ -1471,6 +1701,7 @@ fn apply_filter(pm: &mut Pixmap, filter: &Filter) -> Result<(), String> {
             }
         }
         Filter::Saturate(factor) => {
+            let factor = *factor;
             for p in pm.pixels_mut() {
                 let a = p.alpha();
                 if a == 0 {
@@ -1490,6 +1721,7 @@ fn apply_filter(pm: &mut Pixmap, filter: &Filter) -> Result<(), String> {
             }
         }
         Filter::Warmth(w) => {
+            let w = *w;
             let dr = w * 26.0;
             let dg = w * 8.0;
             let db = -w * 28.0;
@@ -1508,6 +1740,7 @@ fn apply_filter(pm: &mut Pixmap, filter: &Filter) -> Result<(), String> {
             }
         }
         Filter::Mask(shape) => {
+            let shape = *shape;
             let w = pm.width();
             let h = pm.height();
             let mut mask = Pixmap::new(w, h).ok_or("failed allocating shape mask")?;
@@ -1535,9 +1768,93 @@ fn apply_filter(pm: &mut Pixmap, filter: &Filter) -> Result<(), String> {
             }
         }
         Filter::Frame { kind, bg } => {
-            apply_device_frame(pm, kind, bg)?;
+            apply_device_frame(pm, *kind, *bg)?;
         }
-        Filter::Scrim(_) | Filter::Glass(_) | Filter::Shadow { .. } => {}
+        Filter::MaskImg { path, invert } => {
+            let full = resolve_path(base_dir, path);
+            let mimg = image::open(&full)
+                .map_err(|e| format!("mask_img '{}': {e}", full.display()))?
+                .to_rgba8();
+            let resized = image::imageops::resize(&mimg, pm.width(), pm.height(), FilterType::Triangle);
+            let has_alpha_var = resized.pixels().any(|p| p[3] < 250);
+            for (dst, mp) in pm.pixels_mut().iter_mut().zip(resized.pixels()) {
+                let mut m = if has_alpha_var {
+                    mp[3] as f32 / 255.0
+                } else {
+                    (0.2126 * mp[0] as f32 + 0.7152 * mp[1] as f32 + 0.0722 * mp[2] as f32) / 255.0
+                };
+                if *invert {
+                    m = 1.0 - m;
+                }
+                let a = (dst.alpha() as f32 * m).round().clamp(0.0, 255.0) as u8;
+                let r = (dst.red() as f32 * m).round().min(a as f32) as u8;
+                let g = (dst.green() as f32 * m).round().min(a as f32) as u8;
+                let b = (dst.blue() as f32 * m).round().min(a as f32) as u8;
+                if let Some(np) = PremultipliedColorU8::from_rgba(r, g, b, a) {
+                    *dst = np;
+                }
+            }
+        }
+        Filter::MotionBlur { angle_deg, dist } => {
+            if *dist > 0.5 {
+                apply_motion_blur(pm, *angle_deg, *dist)?;
+            }
+        }
+        Filter::Chromatic { dx, dy } => {
+            apply_chromatic(pm, *dx, *dy)?;
+        }
+        Filter::Halftone { cell, angle_deg } => {
+            apply_halftone(pm, *cell, *angle_deg);
+        }
+        Filter::GradientMap(colors) => {
+            for p in pm.pixels_mut() {
+                let a = p.alpha();
+                if a == 0 {
+                    continue;
+                }
+                let af = a as f32 / 255.0;
+                let ur = (p.red() as f32 / af).clamp(0.0, 255.0);
+                let ug = (p.green() as f32 / af).clamp(0.0, 255.0);
+                let ub = (p.blue() as f32 / af).clamp(0.0, 255.0);
+                let lum = ((0.2126 * ur + 0.7152 * ug + 0.0722 * ub) / 255.0).clamp(0.0, 1.0);
+                let mapped = sample_color_stops(colors, lum);
+                let nr = (mapped.r as f32 * af).round().min(a as f32) as u8;
+                let ng = (mapped.g as f32 * af).round().min(a as f32) as u8;
+                let nb = (mapped.b as f32 * af).round().min(a as f32) as u8;
+                if let Some(np) = PremultipliedColorU8::from_rgba(nr, ng, nb, a) {
+                    *p = np;
+                }
+            }
+        }
+        Filter::ChromaKey { color, tolerance, feather } => {
+            apply_chroma_key(pm, *color, *tolerance, *feather);
+        }
+        Filter::RimLight { color, dir, width, strength } => {
+            apply_rim_light(pm, *color, *dir, *width, *strength)?;
+        }
+        Filter::FillImg { path, fit } => {
+            let full = resolve_path(base_dir, path);
+            let img = image::open(&full)
+                .map_err(|e| format!("fill_img '{}': {e}", full.display()))?
+                .to_rgba8();
+            let fitted = fit_image(&img, pm.width(), pm.height(), *fit, Focus::Center);
+            let fill_pm = rgba_to_pixmap(&fitted)?;
+            let mut mp = PixmapPaint::default();
+            mp.blend_mode = BlendMode::SourceIn;
+            pm.draw_pixmap(0, 0, fill_pm.as_ref(), &mp, Transform::identity(), None);
+        }
+        Filter::Vibrance(amount) => {
+            apply_vibrance(pm, *amount);
+        }
+        Filter::Levels { in_black, gamma, in_white, out_black, out_white } => {
+            apply_levels(pm, *in_black, *gamma, *in_white, *out_black, *out_white);
+        }
+        Filter::Sharpen(amount) => {
+            if *amount > 0.01 {
+                apply_sharpen(pm, *amount);
+            }
+        }
+        Filter::Scrim(_) | Filter::Glass(_) | Filter::Shadow { .. } | Filter::Glow { .. } => {}
     }
     Ok(())
 }
@@ -1634,6 +1951,18 @@ fn draw_debug_nodes(
 }
 
 pub fn save_pixmap_with_quality(pm: &Pixmap, path: &Path, quality: u8) -> Result<(), String> {
+    save_pixmap_with_meta(pm, path, quality, None)
+}
+
+/// Save rendered pixmap as PNG, JPEG, or WebP. For PNG outputs, optionally embeds the source
+/// Picta DSL inside a standard `iTXt` metadata chunk (`picta_dsl`) so any exported PNG can
+/// be dragged straight back into Picta Studio for lossless layer editing.
+pub fn save_pixmap_with_meta(
+    pm: &Pixmap,
+    path: &Path,
+    quality: u8,
+    dsl_meta: Option<&str>,
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -1654,10 +1983,103 @@ pub fn save_pixmap_with_quality(pm: &Pixmap, path: &Path, quality: u8) -> Result
         let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, quality.clamp(1, 100));
         rgb.write_with_encoder(enc)
             .map_err(|e| format!("failed encoding JPEG '{}': {e}", path.display()))
+    } else if ext == "png" {
+        use image::ImageEncoder;
+        let mut png_bytes = Vec::new();
+        let enc = image::codecs::png::PngEncoder::new(&mut png_bytes);
+        enc.write_image(&rgba, rgba.width(), rgba.height(), image::ExtendedColorType::Rgba8)
+            .map_err(|e| format!("failed encoding PNG '{}': {e}", path.display()))?;
+        if let Some(dsl) = dsl_meta {
+            png_bytes = inject_png_itxt(&png_bytes, "picta_dsl", dsl);
+        }
+        std::fs::write(path, png_bytes)
+            .map_err(|e| format!("failed saving '{}': {e}", path.display()))
     } else {
         rgba.save(path)
             .map_err(|e| format!("failed saving '{}': {e}", path.display()))
     }
+}
+
+/// Inject a standard PNG `iTXt` (UTF-8 uncompressed) chunk immediately before `IEND`.
+pub fn inject_png_itxt(png: &[u8], keyword: &str, text: &str) -> Vec<u8> {
+    if png.len() < 20 || &png[..8] != b"\x89PNG\r\n\x1a\n" {
+        return png.to_vec();
+    }
+    // Locate IEND chunk boundary (last 12 bytes of a valid PNG).
+    let iend_pos = png.len().saturating_sub(12);
+    if &png[iend_pos + 4..iend_pos + 8] != b"IEND" {
+        return png.to_vec();
+    }
+    let mut data = Vec::with_capacity(keyword.len() + 5 + text.len());
+    data.extend_from_slice(keyword.as_bytes());
+    data.push(0); // null separator after keyword
+    data.push(0); // compression flag = 0 (uncompressed)
+    data.push(0); // compression method = 0
+    data.push(0); // language tag empty + null
+    data.push(0); // translated keyword empty + null
+    data.extend_from_slice(text.as_bytes());
+
+    let mut out = Vec::with_capacity(png.len() + data.len() + 12);
+    out.extend_from_slice(&png[..iend_pos]);
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(b"iTXt");
+    out.extend_from_slice(&data);
+    let crc = png_crc32(b"iTXt", &data);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&png[iend_pos..]);
+    out
+}
+
+/// Extract embedded `picta_dsl` UTF-8 text from a Picta-exported PNG's `iTXt` chunk.
+pub fn extract_png_dsl(png: &[u8]) -> Option<String> {
+    if png.len() < 20 || &png[..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let mut pos = 8usize;
+    while pos + 12 <= png.len() {
+        let len = u32::from_be_bytes([png[pos], png[pos + 1], png[pos + 2], png[pos + 3]]) as usize;
+        let ctype = &png[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start.saturating_add(len);
+        if data_end + 4 > png.len() {
+            break;
+        }
+        if ctype == b"iTXt" {
+            let chunk = &png[data_start..data_end];
+            if let Some(rest) = chunk.strip_prefix(b"picta_dsl\0") {
+                if rest.len() >= 4 && rest[0] == 0 {
+                    // Skip compression flag (1), method (1), language tag\0, translated keyword\0
+                    let after_hdr = &rest[2..];
+                    if let Some(n1) = after_hdr.iter().position(|&b| b == 0) {
+                        let after_lang = &after_hdr[n1 + 1..];
+                        if let Some(n2) = after_lang.iter().position(|&b| b == 0) {
+                            let text_bytes = &after_lang[n2 + 1..];
+                            if let Ok(s) = std::str::from_utf8(text_bytes) {
+                                return Some(s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos = data_end + 4;
+    }
+    None
+}
+
+fn png_crc32(ctype: &[u8], data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in ctype.iter().chain(data.iter()) {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
 }
 
 fn to_blend_mode(b: BlendKind) -> BlendMode {
@@ -1667,6 +2089,12 @@ fn to_blend_mode(b: BlendKind) -> BlendMode {
         BlendKind::Screen => BlendMode::Screen,
         BlendKind::Overlay => BlendMode::Overlay,
         BlendKind::SoftLight => BlendMode::SoftLight,
+        BlendKind::Darken => BlendMode::Darken,
+        BlendKind::Lighten => BlendMode::Lighten,
+        BlendKind::ColorDodge => BlendMode::ColorDodge,
+        BlendKind::ColorBurn => BlendMode::ColorBurn,
+        BlendKind::HardLight => BlendMode::HardLight,
+        BlendKind::Difference => BlendMode::Difference,
     }
 }
 
@@ -1744,7 +2172,7 @@ fn apply_device_frame(pm: &mut Pixmap, kind: FrameKind, bg_opt: Option<Color>) -
             let content_pm = rgba_to_pixmap(&content_img)?;
             framed.draw_pixmap(0, bar_h as i32, content_pm.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
             // Clip outer window rounded corners + crisp 1px rim
-            apply_filter(&mut framed, &Filter::Round(radius))?;
+            apply_filter(&mut framed, &Filter::Round(radius), Path::new("."))?;
             if let Some(rim) = rounded_rect_path(0.5, 0.5, wf - 1.0, hf - 1.0, radius) {
                 let mut paint = Paint::default();
                 paint.set_color(to_sk_color(Color { r: 255, g: 255, b: 255, a: 45 }));
@@ -1768,7 +2196,7 @@ fn apply_device_frame(pm: &mut Pixmap, kind: FrameKind, bg_opt: Option<Color>) -
             let ih = (hf - bezel * 2.0).round().max(1.0) as u32;
             let inner_img = image::imageops::resize(&src, iw, ih, FilterType::Lanczos3);
             let mut inner_pm = rgba_to_pixmap(&inner_img)?;
-            apply_filter(&mut inner_pm, &Filter::Round(inner_r))?;
+            apply_filter(&mut inner_pm, &Filter::Round(inner_r), Path::new("."))?;
             framed.draw_pixmap(bezel.round() as i32, bezel.round() as i32, inner_pm.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
             // Subtle top dynamic island pill
             let pill_w = (iw as f32 * 0.28).clamp(28.0, 76.0);
@@ -1932,4 +2360,336 @@ pub fn relative_luminance(r: u8, g: u8, b: u8) -> f32 {
         }
     }
     0.2126 * chan(r) + 0.7152 * chan(g) + 0.0722 * chan(b)
+}
+
+fn apply_motion_blur(pm: &mut Pixmap, angle_deg: f32, dist: f32) -> Result<(), String> {
+    let w = pm.width() as i32;
+    let h = pm.height() as i32;
+    let src = pm.pixels().to_vec();
+    let rad = angle_deg.to_radians();
+    let dx = rad.cos();
+    let dy = rad.sin();
+    let half = (dist * 0.5).clamp(1.0, 60.0);
+    let steps = (dist.round() as i32).clamp(3, 31) | 1; // odd count
+    let mid = steps / 2;
+
+    for y in 0..h {
+        for x in 0..w {
+            let mut sr = 0.0f32;
+            let mut sg = 0.0f32;
+            let mut sb = 0.0f32;
+            let mut sa = 0.0f32;
+            let mut wsum = 0.0f32;
+            for k in -mid..=mid {
+                let t = k as f32 / mid.max(1) as f32;
+                let wt = 1.0 - 0.45 * t.abs();
+                let sx = (x as f32 + dx * t * half).round().clamp(0.0, (w - 1) as f32) as i32;
+                let sy = (y as f32 + dy * t * half).round().clamp(0.0, (h - 1) as f32) as i32;
+                let p = src[(sy * w + sx) as usize];
+                sr += p.red() as f32 * wt;
+                sg += p.green() as f32 * wt;
+                sb += p.blue() as f32 * wt;
+                sa += p.alpha() as f32 * wt;
+                wsum += wt;
+            }
+            let a = (sa / wsum).round().clamp(0.0, 255.0) as u8;
+            let r = (sr / wsum).round().clamp(0.0, a as f32) as u8;
+            let g = (sg / wsum).round().clamp(0.0, a as f32) as u8;
+            let b = (sb / wsum).round().clamp(0.0, a as f32) as u8;
+            if let Some(np) = PremultipliedColorU8::from_rgba(r, g, b, a) {
+                pm.pixels_mut()[(y * w + x) as usize] = np;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_chromatic(pm: &mut Pixmap, dx: f32, dy: f32) -> Result<(), String> {
+    let w = pm.width() as i32;
+    let h = pm.height() as i32;
+    let src = pm.pixels().to_vec();
+    let ox = dx.round() as i32;
+    let oy = dy.round() as i32;
+
+    for y in 0..h {
+        for x in 0..w {
+            let rx = (x + ox).clamp(0, w - 1);
+            let ry = (y + oy).clamp(0, h - 1);
+            let bx = (x - ox).clamp(0, w - 1);
+            let by = (y - oy).clamp(0, h - 1);
+            let pr = src[(ry * w + rx) as usize];
+            let pg = src[(y * w + x) as usize];
+            let pb = src[(by * w + bx) as usize];
+            let a = pg.alpha().max(pr.alpha()).max(pb.alpha());
+            let r = pr.red().min(a);
+            let g = pg.green().min(a);
+            let b = pb.blue().min(a);
+            if let Some(np) = PremultipliedColorU8::from_rgba(r, g, b, a) {
+                pm.pixels_mut()[(y * w + x) as usize] = np;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_halftone(pm: &mut Pixmap, cell: f32, angle_deg: f32) {
+    let w = pm.width() as usize;
+    let rad = angle_deg.to_radians();
+    let ca = rad.cos();
+    let sa = rad.sin();
+    let half = cell * 0.5;
+
+    for (idx, p) in pm.pixels_mut().iter_mut().enumerate() {
+        let a = p.alpha();
+        if a == 0 {
+            continue;
+        }
+        let af = a as f32 / 255.0;
+        let x = (idx % w) as f32;
+        let y = (idx / w) as f32;
+        let rx = x * ca + y * sa;
+        let ry = -x * sa + y * ca;
+        let gx = ((rx.rem_euclid(cell)) - half).abs();
+        let gy = ((ry.rem_euclid(cell)) - half).abs();
+        let dist = (gx * gx + gy * gy).sqrt();
+
+        let ur = (p.red() as f32 / af).clamp(0.0, 255.0);
+        let ug = (p.green() as f32 / af).clamp(0.0, 255.0);
+        let ub = (p.blue() as f32 / af).clamp(0.0, 255.0);
+        let lum = (0.2126 * ur + 0.7152 * ug + 0.0722 * ub) / 255.0;
+        let dot_r = lum.sqrt() * cell * 0.58;
+        let cov = (dot_r - dist + 0.75).clamp(0.0, 1.0);
+        let mult = 0.22 + 0.78 * cov;
+
+        let nr = (p.red() as f32 * mult).round().min(a as f32) as u8;
+        let ng = (p.green() as f32 * mult).round().min(a as f32) as u8;
+        let nb = (p.blue() as f32 * mult).round().min(a as f32) as u8;
+        if let Some(np) = PremultipliedColorU8::from_rgba(nr, ng, nb, a) {
+            *p = np;
+        }
+    }
+}
+
+fn apply_chroma_key(pm: &mut Pixmap, key: Color, tolerance: f32, feather: f32) {
+    let kr = key.r as f32 / 255.0;
+    let kg = key.g as f32 / 255.0;
+    let kb = key.b as f32 / 255.0;
+    let is_green_screen = kg > kr + 0.35 && kg > kb + 0.35;
+    let is_blue_screen = kb > kr + 0.35 && kb > kg + 0.35;
+
+    for p in pm.pixels_mut() {
+        let a = p.alpha();
+        if a == 0 {
+            continue;
+        }
+        let af = a as f32 / 255.0;
+        let r = (p.red() as f32 / af / 255.0).clamp(0.0, 1.0);
+        let mut g = (p.green() as f32 / af / 255.0).clamp(0.0, 1.0);
+        let mut b = (p.blue() as f32 / af / 255.0).clamp(0.0, 1.0);
+
+        let dist = ((r - kr).powi(2) + (g - kg).powi(2) + (b - kb).powi(2)).sqrt() / 1.73205;
+        let mut keep = if dist <= tolerance {
+            0.0
+        } else if dist < tolerance + feather {
+            let t = (dist - tolerance) / feather.max(0.001);
+            t * t * (3.0 - 2.0 * t)
+        } else {
+            1.0
+        };
+
+        // For green/blue chroma screens, also key shadowed green pixels cleanly and despill edges.
+        if is_green_screen {
+            let g_excess = g - r.max(b);
+            if g_excess > 0.14 && g > 0.22 {
+                let k2 = (1.0 - ((g_excess - 0.14) / (feather + 0.12)).clamp(0.0, 1.0)).powf(1.4);
+                keep = keep.min(k2);
+            }
+            // Spill suppression removes green fringe on semi-transparent edges.
+            if g > r.max(b) {
+                let spill = g - r.max(b);
+                let clamp_g = r.max(b) + spill * 0.15;
+                g = g.min(clamp_g);
+            }
+        } else if is_blue_screen {
+            let b_excess = b - r.max(g);
+            if b_excess > 0.14 && b > 0.22 {
+                let k2 = (1.0 - ((b_excess - 0.14) / (feather + 0.12)).clamp(0.0, 1.0)).powf(1.4);
+                keep = keep.min(k2);
+            }
+            if b > r.max(g) {
+                b = b.min(r.max(g) + (b - r.max(g)) * 0.15);
+            }
+        }
+
+        let na = (a as f32 * keep).round().clamp(0.0, 255.0) as u8;
+        let naf = na as f32 / 255.0;
+        let nr = (r * 255.0 * naf).round().clamp(0.0, na as f32) as u8;
+        let ng = (g * 255.0 * naf).round().clamp(0.0, na as f32) as u8;
+        let nb = (b * 255.0 * naf).round().clamp(0.0, na as f32) as u8;
+        if let Some(np) = PremultipliedColorU8::from_rgba(nr, ng, nb, na) {
+            *p = np;
+        }
+    }
+}
+
+fn apply_rim_light(
+    pm: &mut Pixmap,
+    color: Color,
+    dir: Option<Direction>,
+    width: f32,
+    strength: f32,
+) -> Result<(), String> {
+    let w = pm.width() as i32;
+    let h = pm.height() as i32;
+    let alpha_buf: Vec<u8> = pm.pixels().iter().map(|p| p.alpha()).collect();
+    let max_d = width.ceil().clamp(1.0, 48.0) as i32;
+    let dirs: &[(i32, i32)] = match dir {
+        Some(Direction::Left) => &[(-1, 0), (-1, -1), (-1, 1)],
+        Some(Direction::Right) => &[(1, 0), (1, -1), (1, 1)],
+        Some(Direction::Top) => &[(0, -1), (-1, -1), (1, -1)],
+        Some(Direction::Bottom) => &[(0, 1), (-1, 1), (1, 1)],
+        None => &[(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)],
+    };
+
+    let cr = color.r as f32 / 255.0;
+    let cg = color.g as f32 / 255.0;
+    let cb = color.b as f32 / 255.0;
+    let ca = (color.a as f32 / 255.0) * strength;
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) as usize;
+            let a = alpha_buf[idx];
+            if a < 16 {
+                continue;
+            }
+            let mut min_dist = (max_d + 1) as f32;
+            for &(dx, dy) in dirs {
+                let step_len = if dx != 0 && dy != 0 { 1.4142f32 } else { 1.0 };
+                for k in 1..=max_d {
+                    let sx = x + dx * k;
+                    let sy = y + dy * k;
+                    let outside = sx < 0 || sx >= w || sy < 0 || sy >= h;
+                    let transparent = outside || alpha_buf[(sy * w + sx) as usize] < 40;
+                    if transparent {
+                        min_dist = min_dist.min(k as f32 * step_len);
+                        break;
+                    }
+                }
+            }
+            if min_dist > width {
+                continue;
+            }
+            let rim = (1.0 - min_dist / width).clamp(0.0, 1.0).powf(1.6) * ca;
+            if rim <= 0.005 {
+                continue;
+            }
+            let p = pm.pixels()[idx];
+            let af = a as f32 / 255.0;
+            let dr = (p.red() as f32 / af / 255.0).clamp(0.0, 1.0);
+            let dg = (p.green() as f32 / af / 255.0).clamp(0.0, 1.0);
+            let db = (p.blue() as f32 / af / 255.0).clamp(0.0, 1.0);
+            // Screen blend rim light onto subject edges.
+            let sr = (1.0 - (1.0 - dr) * (1.0 - cr * rim)).clamp(0.0, 1.0);
+            let sg = (1.0 - (1.0 - dg) * (1.0 - cg * rim)).clamp(0.0, 1.0);
+            let sb = (1.0 - (1.0 - db) * (1.0 - cb * rim)).clamp(0.0, 1.0);
+            let nr = (sr * 255.0 * af).round().clamp(0.0, a as f32) as u8;
+            let ng = (sg * 255.0 * af).round().clamp(0.0, a as f32) as u8;
+            let nb = (sb * 255.0 * af).round().clamp(0.0, a as f32) as u8;
+            if let Some(np) = PremultipliedColorU8::from_rgba(nr, ng, nb, a) {
+                pm.pixels_mut()[idx] = np;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_vibrance(pm: &mut Pixmap, amount: f32) {
+    for p in pm.pixels_mut() {
+        let a = p.alpha();
+        if a == 0 {
+            continue;
+        }
+        let af = a as f32 / 255.0;
+        let r = (p.red() as f32 / af / 255.0).clamp(0.0, 1.0);
+        let g = (p.green() as f32 / af / 255.0).clamp(0.0, 1.0);
+        let b = (p.blue() as f32 / af / 255.0).clamp(0.0, 1.0);
+        let max_c = r.max(g).max(b);
+        let avg = (r + g + b) / 3.0;
+        let sat = max_c - r.min(g).min(b);
+        // Boost low-saturation pixels more strongly while protecting already-saturated hues.
+        let amt = amount * (1.0 - sat);
+        let nr = ((r + (r - avg) * amt).clamp(0.0, 1.0) * 255.0 * af).round().clamp(0.0, a as f32) as u8;
+        let ng = ((g + (g - avg) * amt).clamp(0.0, 1.0) * 255.0 * af).round().clamp(0.0, a as f32) as u8;
+        let nb = ((b + (b - avg) * amt).clamp(0.0, 1.0) * 255.0 * af).round().clamp(0.0, a as f32) as u8;
+        if let Some(np) = PremultipliedColorU8::from_rgba(nr, ng, nb, a) {
+            *p = np;
+        }
+    }
+}
+
+fn apply_levels(
+    pm: &mut Pixmap,
+    in_black: f32,
+    gamma: f32,
+    in_white: f32,
+    out_black: f32,
+    out_white: f32,
+) {
+    let inv_span = 1.0 / (in_white - in_black).max(0.01);
+    let inv_gamma = 1.0 / gamma.max(0.1);
+    let out_span = out_white - out_black;
+    let map_c = |v: f32| -> f32 {
+        let norm = ((v - in_black) * inv_span).clamp(0.0, 1.0).powf(inv_gamma);
+        (out_black + norm * out_span).clamp(0.0, 1.0)
+    };
+    for p in pm.pixels_mut() {
+        let a = p.alpha();
+        if a == 0 {
+            continue;
+        }
+        let af = a as f32 / 255.0;
+        let r = map_c((p.red() as f32 / af / 255.0).clamp(0.0, 1.0));
+        let g = map_c((p.green() as f32 / af / 255.0).clamp(0.0, 1.0));
+        let b = map_c((p.blue() as f32 / af / 255.0).clamp(0.0, 1.0));
+        let nr = (r * 255.0 * af).round().clamp(0.0, a as f32) as u8;
+        let ng = (g * 255.0 * af).round().clamp(0.0, a as f32) as u8;
+        let nb = (b * 255.0 * af).round().clamp(0.0, a as f32) as u8;
+        if let Some(np) = PremultipliedColorU8::from_rgba(nr, ng, nb, a) {
+            *p = np;
+        }
+    }
+}
+
+fn apply_sharpen(pm: &mut Pixmap, amount: f32) {
+    let w = pm.width() as i32;
+    let h = pm.height() as i32;
+    if w < 3 || h < 3 {
+        return;
+    }
+    let src = pm.pixels().to_vec();
+    let dst = pm.pixels_mut();
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            let idx = (y * w + x) as usize;
+            let c = src[idx];
+            let a = c.alpha();
+            if a == 0 {
+                continue;
+            }
+            let up = src[((y - 1) * w + x) as usize];
+            let dn = src[((y + 1) * w + x) as usize];
+            let lf = src[(y * w + (x - 1)) as usize];
+            let rt = src[(y * w + (x + 1)) as usize];
+            let blur_r = (up.red() as f32 + dn.red() as f32 + lf.red() as f32 + rt.red() as f32) * 0.25;
+            let blur_g = (up.green() as f32 + dn.green() as f32 + lf.green() as f32 + rt.green() as f32) * 0.25;
+            let blur_b = (up.blue() as f32 + dn.blue() as f32 + lf.blue() as f32 + rt.blue() as f32) * 0.25;
+            let nr = (c.red() as f32 + (c.red() as f32 - blur_r) * amount).round().clamp(0.0, a as f32) as u8;
+            let ng = (c.green() as f32 + (c.green() as f32 - blur_g) * amount).round().clamp(0.0, a as f32) as u8;
+            let nb = (c.blue() as f32 + (c.blue() as f32 - blur_b) * amount).round().clamp(0.0, a as f32) as u8;
+            if let Some(np) = PremultipliedColorU8::from_rgba(nr, ng, nb, a) {
+                dst[idx] = np;
+            }
+        }
+    }
 }

@@ -1,0 +1,21 @@
+# Picta v0.6 Darkroom & Clipping Mask Showcase (1200x675)
+# Photo-filled display typography (`fill_img`), `blend=difference`, and global non-destructive `adjust` layer.
+canvas 1200x675 #0d0f12
+  # Subtle gallery paper split: dark charcoal left, warm alabaster right
+  rect @top-right margin=0 w=460 h=675 bg=#ebe7de decorative
+
+  # Giant photo-clipped display typography (fills letters with wet night F1 reflection photo!)
+  text "SPEED" @left margin=56 size=218 font="Helvetica Neue" weight=bold tracking=-4 scale-x=0.88 decorative | fill_img("assets/f1_night_rain.jpg", cover) | contrast(1.18) | sharpen(0.6)
+
+  # Difference-blended index crossing the light/dark architectural split (auto-inverts cleanly!)
+  text "NIGHT  CIRCUIT  ·  ARCHIVE  06" @top-center margin=38,56 size=12 weight=bold tracking=3.5 blend=difference color=#f4f3ef decorative
+
+  # Quiet editorial copy seated in right alabaster column
+  col @right margin=56 w=348 gap=16
+    text "把光影直接灌进字形" size=34 serif light tracking=1 line-height=1.28 color=#18181b
+    text "Clipping masks (`fill_img` / `clip-prev`), `blend=difference`, and a single global `adjust` layer tie typography and photography onto one archival print." size=14 weight=light line-height=1.7 color=#52525b
+
+  text "PICTA  v0.6  ·  STUDIO + TWEAK + WATCH" @bottom-left margin=36,56 size=11 weight=medium tracking=2.6 color=#a1a1aa
+
+  # Global non-destructive adjustment layer unifying the entire composition (matte film levels + vibrance + micro-grain)
+  adjust | levels(0.01, 1.0, 0.99, 0.025, 0.975) | vibrance(0.15) | grain(0.014)

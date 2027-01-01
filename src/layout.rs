@@ -89,8 +89,9 @@ pub fn solve(doc: &Document, font_ctx: &mut FontCtx, base_dir: &Path) -> Result<
             && child.common.anchor.is_none()
             && child.common.w.is_none()
             && child.common.h.is_none();
+        let is_adjust = matches!(child.kind, NodeKind::Adjust);
 
-        if is_bg_img {
+        if is_bg_img || is_adjust {
             let mut r = resolve_single_node(
                 child,
                 canvas_rect,
@@ -331,7 +332,7 @@ fn anchor_position(anchor: Anchor, parent_rect: RectF, m: Edges, w: f32, h: f32)
     let x = match anchor {
         Anchor::TopLeft | Anchor::Left | Anchor::BottomLeft | Anchor::Fill => parent_rect.x + m.left,
         Anchor::TopCenter | Anchor::Center | Anchor::BottomCenter => {
-            parent_rect.x + (parent_rect.w - w) * 0.5
+            parent_rect.x + (parent_rect.w - w) * 0.5 + (m.left - m.right)
         }
         Anchor::TopRight | Anchor::Right | Anchor::BottomRight => {
             parent_rect.x + parent_rect.w - m.right - w
@@ -340,7 +341,9 @@ fn anchor_position(anchor: Anchor, parent_rect: RectF, m: Edges, w: f32, h: f32)
     };
     let y = match anchor {
         Anchor::TopLeft | Anchor::TopCenter | Anchor::TopRight | Anchor::Fill => parent_rect.y + m.top,
-        Anchor::Left | Anchor::Center | Anchor::Right => parent_rect.y + (parent_rect.h - h) * 0.5,
+        Anchor::Left | Anchor::Center | Anchor::Right => {
+            parent_rect.y + (parent_rect.h - h) * 0.5 + (m.top - m.bottom)
+        }
         Anchor::BottomLeft | Anchor::BottomCenter | Anchor::BottomRight => {
             parent_rect.y + parent_rect.h - m.bottom - h
         }
@@ -551,7 +554,7 @@ fn resolve_single_node(
         rect,
         parent_bounds,
         sibling_group,
-        is_background: is_bg,
+        is_background: is_bg || node.common.decorative,
         missing_glyphs: Vec::new(),
         natural_img_size,
         text_metrics: None,
@@ -675,6 +678,9 @@ fn build_taffy_node<'a>(
             .map_err(|e| format!("taffy error on '{}': {e:?}", node.id))?,
         NodeKind::Bar { .. } => tree
             .new_leaf_with_context(style, LeafData::Fixed { w: 200.0, h: 10.0 })
+            .map_err(|e| format!("taffy error on '{}': {e:?}", node.id))?,
+        NodeKind::Adjust => tree
+            .new_leaf_with_context(style, LeafData::Fixed { w: 0.0, h: 0.0 })
             .map_err(|e| format!("taffy error on '{}': {e:?}", node.id))?,
     };
 
@@ -930,7 +936,7 @@ fn extract_resolved(
         rect,
         parent_bounds,
         sibling_group,
-        is_background: is_bg,
+        is_background: is_bg || node.common.decorative,
         missing_glyphs,
         natural_img_size,
         text_metrics,
@@ -994,5 +1000,6 @@ fn kind_name(k: &NodeKind) -> &'static str {
         NodeKind::Bar { .. } => "bar",
         NodeKind::Qr { .. } => "qr",
         NodeKind::Seal { .. } => "seal",
+        NodeKind::Adjust => "adjust",
     }
 }

@@ -1,0 +1,36 @@
+# Picta v0.5 Editorial Motorsport Poster (900x1200) — Swiss / F1 Official Grid Aesthetic
+# Unified rain-slicked night photography + flat high-contrast brutalist typography (zero WordArt glow, zero fake cutouts).
+canvas poster #090c10
+  # Unified real-perspective night rain photograph with minimal bottom fade for telemetry legibility
+  img "assets/f1_night_rain.jpg" fit=cover | contrast(1.06) | fade(bottom, 0.22, #070a0ee8)
+
+  # Top folio bar
+  row @top-center margin=44,48 w=804 justify=between align=center
+    row gap=12 align=center
+      rect w=24 h=2 bg=#dc2626
+      text "NIGHT  GRAND  PRIX  ·  ROUND 18  ·  58 LAPS" size=11 weight=medium tracking=3 color=#cbd5e1
+    text "CLASSIFIED  P1  ·  2026" size=11 weight=bold tracking=3 color=#f87171
+
+  # Flush-left brutalist stacked display title + flush-right iconic crimson "01"
+  col @top-left margin=92,48 w=540 gap=12
+    text "RACE\nWINNER" size=92 font="Helvetica Neue" weight=bold tracking=-1 line-height=1.0 color=#f4f3ef
+    text "Wet track · Intermediate tyres · Pole to flag" size=14 weight=light tracking=0.4 color=#cbd5e1dd
+
+  text "01" @top-right margin=86,48 size=176 font="Helvetica Neue" weight=bold tracking=-4 line-height=1.0 color=#dc2626
+
+  # Bottom telemetry order (clean Swiss hairline + real race metrics, zero cards/pills)
+  col @bottom-center margin=40,48 w=804 gap=14
+    rect w=100% h=1 bg=#ffffff26
+    row w=100% justify=between align=end
+      col gap=4
+        text "FASTEST LAP" size=10 weight=medium tracking=2.6 color=#94a3b8
+        text "1:28.412" size=24 font="Helvetica Neue" weight=bold tracking=0.5 color=#f4f3ef
+      col gap=4
+        text "TOP SPEED" size=10 weight=medium tracking=2.6 color=#94a3b8
+        text "338 KM/H" size=24 font="Helvetica Neue" weight=bold tracking=0.5 color=#f4f3ef
+      col gap=4
+        text "MARGIN" size=10 weight=medium tracking=2.6 color=#94a3b8
+        text "+14.820 S" size=24 font="Helvetica Neue" weight=bold tracking=0.5 color=#f4f3ef
+      col gap=6 align=end
+        text "PACE DELTA" size=10 weight=medium tracking=2.6 color=#94a3b8
+        sparkline 82,84,81,86,89,92,90,95,97,99 w=144 h=28 color=#dc2626 fill=#dc262638 stroke=2.0 smooth dots

@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Picta Studio</title>
+<style>
+  :root {
+    --bg: #111214; --panel: #181a1f; --border: #272a32; --text: #eceef2;
+    --muted: #8b92a1; --accent: #dc2626; --ok: #22c55e; --warn: #f59e0b;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; overflow: hidden; }
+  .app { display: grid; grid-template-rows: 46px 1fr; height: 100%; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 0 14px; background: var(--panel); border-bottom: 1px solid var(--border); gap: 12px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: .04em; }
+  .brand span.file { color: var(--muted); font-weight: 400; font-family: ui-monospace, monospace; font-size: 12px; }
+  .toolbar { display: flex; align-items: center; gap: 8px; }
+  button, select, input[type=text], input[type=number] {
+    background: #22252c; color: var(--text); border: 1px solid var(--border); border-radius: 6px;
+    padding: 5px 10px; font: inherit; outline: none;
+  }
+  button { cursor: pointer; transition: background .12s, border-color .12s; }
+  button:hover { background: #2b2f39; border-color: #3a404f; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.primary:hover { background: #b91c1c; }
+  .main { display: grid; grid-template-columns: 1fr 340px; min-height: 0; }
+  .stage-wrap { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  .stage { flex: 1; display: flex; align-items: center; justify-content: center; padding: 24px; overflow: auto; position: relative;
+    background: radial-gradient(circle at 50% 40%, #1c1f26 0%, #111214 80%); }
+  .canvas-box { position: relative; display: inline-block; box-shadow: 0 18px 50px rgba(0,0,0,.55); user-select: none; }
+  .canvas-box img { display: block; max-width: calc(100vw - 410px); max-height: calc(100vh - 150px); width: auto; height: auto; }
+  .overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: auto; cursor: crosshair; }
+  .oracle-bar { height: 42px; display: flex; align-items: center; justify-content: space-between; padding: 0 14px; background: var(--panel); border-top: 1px solid var(--border); font-size: 12px; gap: 10px; }
+  .pill { padding: 2px 8px; border-radius: 999px; font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+  .pill.ok { background: #14532d; color: #86efac; }
+  .pill.warning { background: #78350f; color: #fde68a; }
+  .pill.error { background: #7f1d1d; color: #fecaca; }
+  .diag-text { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  aside { display: flex; flex-direction: column; background: var(--panel); border-left: 1px solid var(--border); min-height: 0; }
+  .tabs { display: grid; grid-template-columns: 1fr 1fr; border-bottom: 1px solid var(--border); }
+  .tabs button { border: 0; border-radius: 0; background: transparent; padding: 10px; color: var(--muted); border-bottom: 2px solid transparent; }
+  .tabs button.active { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+  .pane { flex: 1; overflow: auto; padding: 12px; display: none; flex-direction: column; gap: 12px; }
+  .pane.active { display: flex; }
+  .sec-title { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin-bottom: 4px; }
+  .layers { max-height: 185px; overflow: auto; border: 1px solid var(--border); border-radius: 6px; }
+  .layer { display: flex; justify-content: space-between; padding: 6px 9px; cursor: pointer; font-family: ui-monospace, monospace; font-size: 12px; border-bottom: 1px solid #1f2229; }
+  .layer:hover { background: #22252d; }
+  .layer.sel { background: #2c1e22; color: #fff; }
+  .layer span.kind { color: var(--muted); font-size: 11px; }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .row > * { flex: 1; min-width: 0; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  input[type=color] { width: 34px; height: 28px; padding: 2px; border-radius: 5px; border: 1px solid var(--border); background: #22252c; flex: 0 0 34px; }
+  .nudge-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+  textarea.code { flex: 1; width: 100%; resize: none; background: #121418; color: #e2e8f0; border: 1px solid var(--border); border-radius: 6px; padding: 10px; font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; tab-size: 2; }
+  .toast { position: fixed; bottom: 54px; left: 50%; transform: translateX(-50%); background: #272b34; color: #fff; padding: 6px 14px; border-radius: 6px; border: 1px solid #3f4656; opacity: 0; pointer-events: none; transition: opacity .2s; font-size: 12px; }
+  .toast.show { opacity: 1; }
+  .drop-mask { position: fixed; inset: 0; background: rgba(17,18,20,.84); border: 2px dashed var(--accent); display: none; align-items: center; justify-content: center; font-size: 18px; font-weight: 600; color: #fff; z-index: 99; pointer-events: none; }
+  .drop-mask.show { display: flex; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <span>PICTA STUDIO</span>
+      <span class="file" id="fileLabel">loading...</span>
+    </div>
+    <div class="toolbar">
+      <select id="presetSel" title="Canvas Preset">
+        <option value="">Canvas Default</option>
+        <option value="poster">poster (900×1200)</option>
+        <option value="og">og (1200×630)</option>
+        <option value="xhs">xhs (1080×1440)</option>
+        <option value="square">square (1080×1080)</option>
+        <option value="bili">bili (1920×1080)</option>
+        <option value="wechat">wechat (900×383)</option>
+        <option value="banner">banner (1500×500)</option>
+      </select>
+      <label style="display:flex;align-items:center;gap:4px;font-size:12px;color:var(--muted)">
+        <input type="checkbox" id="strictChk" /> strict
+      </label>
+      <button id="autofixBtn" title="Apply deterministic Oracle autofix">Auto-Fix</button>
+      <button id="exportPngBtn">Export PNG</button>
+      <button id="exportJpgBtn">JPG @2x</button>
+      <button id="saveBtn" class="primary">Save</button>
+    </div>
+  </header>
+
+  <div class="main">
+    <div class="stage-wrap">
+      <div class="stage" id="stage">
+        <div class="canvas-box" id="canvasBox">
+          <img id="preview" alt="Picta render" />
+          <svg class="overlay" id="overlay"></svg>
+        </div>
+      </div>
+      <div class="oracle-bar">
+        <span id="statusPill" class="pill ok">OK</span>
+        <span id="diagSummary" class="diag-text">Ready — click any element on canvas or use arrow keys to nudge.</span>
+        <span id="dimLabel" style="color:var(--muted);font-family:ui-monospace,monospace"></span>
+      </div>
+    </div>
+
+    <aside>
+      <div class="tabs">
+        <button id="tabInsp" class="active">Inspector</button>
+        <button id="tabCode">DSL Source</button>
+      </div>
+      <div id="paneInsp" class="pane active">
+        <div>
+          <div class="sec-title">Layers (click to select)</div>
+          <div class="layers" id="layerList"></div>
+        </div>
+        <div id="nodeControls" style="display:flex;flex-direction:column;gap:10px"></div>
+      </div>
+      <div id="paneCode" class="pane">
+        <textarea id="dslArea" class="code" spellcheck="false"></textarea>
+        <div class="row">
+          <button id="applyCodeBtn" class="primary">Render (⌘↵)</button>
+        </div>
+      </div>
+    </aside>
+  </div>
+</div>
+<div id="toast" class="toast"></div>
+<div id="dropMask" class="drop-mask">Drop any Picta .png or .picta file to edit all layers</div>
+
+<script>
+let state = { dsl: "", file: "", output: null, revision: 0, nodes: [], size: [1, 1], diagnostics: [], selectedId: null, hoverId: null };
+let dragStart = null;
+let renderTimer = null;
+
+const $ = id => document.getElementById(id);
+function toast(msg) {
+  const el = $("toast"); el.textContent = msg; el.classList.add("show");
+  clearTimeout(el._t); el._t = setTimeout(() => el.classList.remove("show"), 1800);
+}
+
+async function api(path, body) {
+  const r = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
+  const data = await r.json();
+  if (!r.ok || data.error) throw new Error(data.error || ("HTTP " + r.status));
+  return data;
+}
+
+function applyRenderResult(res) {
+  if (typeof res.dsl === "string") { state.dsl = res.dsl; $("dslArea").value = res.dsl; }
+  if (res.file) {
+    state.file = res.file;
+    state.output = res.output || null;
+    $("fileLabel").textContent = res.output ? `${res.file} → ${res.output}` : res.file;
+  }
+  if (typeof res.revision === "number") state.revision = res.revision;
+  if (res.png_b64) $("preview").src = "data:image/png;base64," + res.png_b64;
+  const rep = res.report || {};
+  state.nodes = rep.nodes || [];
+  state.size = rep.size || [1, 1];
+  state.diagnostics = rep.diagnostics || [];
+  $("dimLabel").textContent = state.size[0] + "×" + state.size[1];
+  const pill = $("statusPill");
+  pill.className = "pill " + (rep.status || "ok");
+  pill.textContent = (rep.status || "ok").toUpperCase();
+  if (state.diagnostics.length) {
+    const d = state.diagnostics[0];
+    $("diagSummary").textContent = `[${d.node}] ${d.rule}: ${d.detail} — ${d.fix}`;
+  } else {
+    $("diagSummary").textContent = "Zero diagnostics · Click canvas to select, Arrow keys to nudge (Shift=10px).";
+  }
+  renderLayers();
+  renderOverlay();
+  renderInspector();
+}
+
+async function triggerRender(autofix = false) {
+  try {
+    const res = await api("/api/render", {
+      dsl: state.dsl,
+      preset: $("presetSel").value || null,
+      strict: $("strictChk").checked,
+      autofix
+    });
+    applyRenderResult(res);
+    if (autofix && res.report && res.report.autofixes) toast("Autofixed: " + res.report.autofixes.join(", "));
+  } catch (e) {
+    $("statusPill").className = "pill error";
+    $("statusPill").textContent = "ERROR";
+    $("diagSummary").textContent = e.message;
+  }
+}
+
+async function sendTweak(payload) {
+  try {
+    const res = await api("/api/tweak", Object.assign({
+      dsl: state.dsl,
+      preset: $("presetSel").value || null,
+      strict: $("strictChk").checked
+    }, payload));
+    applyRenderResult(res);
+  } catch (e) { toast("Tweak error: " + e.message); }
+}
+
+function renderLayers() {
+  const box = $("layerList");
+  box.innerHTML = "";
+  for (const n of state.nodes) {
+    const div = document.createElement("div");
+    div.className = "layer" + (n.id === state.selectedId ? " sel" : "");
+    div.innerHTML = `<span>${n.id}</span><span class="kind">${n.kind} · L${n.line}</span>`;
+    div.onclick = () => { state.selectedId = n.id; renderLayers(); renderOverlay(); renderInspector(); };
+    box.appendChild(div);
+  }
+}
+
+function renderOverlay() {
+  const svg = $("overlay");
+  const [cw, ch] = state.size;
+  svg.setAttribute("viewBox", `0 0 ${cw} ${ch}`);
+  svg.innerHTML = "";
+  const drawBox = (id, stroke, dash) => {
+    const n = state.nodes.find(x => x.id === id);
+    if (!n || n.w <= 0 || n.h <= 0) return;
+    const r = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    r.setAttribute("x", n.x); r.setAttribute("y", n.y); r.setAttribute("width", n.w); r.setAttribute("height", n.h);
+    r.setAttribute("fill", "none"); r.setAttribute("stroke", stroke); r.setAttribute("stroke-width", Math.max(1.5, cw / 500));
+    if (dash) r.setAttribute("stroke-dasharray", dash);
+    svg.appendChild(r);
+  };
+  if (state.hoverId && state.hoverId !== state.selectedId) drawBox(state.hoverId, "rgba(255,255,255,0.45)", "6,4");
+  if (state.selectedId) drawBox(state.selectedId, "#ef4444", null);
+}
+
+function getLineForNode(node) {
+  const lines = state.dsl.split("\n");
+  return lines[node.line - 1] || "";
+}
+
+function parseProp(line, key, fallback) {
+  const m = line.match(new RegExp(`(?:^|\\s)${key}=([^\\s|]+)`));
+  return m ? m[1] : fallback;
+}
+
+function parseQuoted(line) {
+  const m = line.match(/"((?:\\.|[^"\\])*)"/);
+  return m ? m[1].replace(/\\n/g, "\n").replace(/\\"/g, '"') : "";
+}
+
+function renderInspector() {
+  const c = $("nodeControls");
+  c.innerHTML = "";
+  const node = state.nodes.find(n => n.id === state.selectedId);
+  if (!node) {
+    c.innerHTML = `<div style="color:var(--muted);font-size:12px">Select a layer above or click directly on the rendered canvas to tweak typography, color, spacing, or transforms.</div>`;
+    return;
+  }
+  const line = getLineForNode(node);
+  const title = document.createElement("div");
+  title.className = "sec-title";
+  title.textContent = `${node.id} (${node.kind}) · ${node.w}×${node.h} at (${node.x}, ${node.y})`;
+  c.appendChild(title);
+
+  const addText = (label, val, onCommit) => {
+    const f = document.createElement("div"); f.className = "field";
+    f.innerHTML = `<label>${label}</label>`;
+    const inp = document.createElement("input"); inp.type = "text"; inp.value = val;
+    inp.onchange = () => onCommit(inp.value);
+    f.appendChild(inp); c.appendChild(f);
+  };
+  const addSlider = (label, val, min, max, step, prop) => {
+    const f = document.createElement("div"); f.className = "field";
+    const num = parseFloat(val) || 0;
+    f.innerHTML = `<label><span>${label}</span><span class="v">${num}</span></label>`;
+    const rng = document.createElement("input"); rng.type = "range"; rng.min = min; rng.max = max; rng.step = step; rng.value = num;
+    rng.oninput = () => { f.querySelector(".v").textContent = rng.value; };
+    rng.onchange = () => sendTweak({ node: node.id, prop, value: rng.value });
+    f.appendChild(rng); c.appendChild(f);
+  };
+  const addColor = (label, val, prop) => {
+    const f = document.createElement("div"); f.className = "field";
+    f.innerHTML = `<label>${label}</label>`;
+    const row = document.createElement("div"); row.className = "row";
+    const cp = document.createElement("input"); cp.type = "color";
+    cp.value = /^#[0-9a-fA-F]{6}/.test(val) ? val.slice(0, 7) : "#ffffff";
+    const txt = document.createElement("input"); txt.type = "text"; txt.value = val;
+    cp.onchange = () => { txt.value = cp.value; sendTweak({ node: node.id, prop, value: cp.value }); };
+    txt.onchange = () => sendTweak({ node: node.id, prop, value: txt.value });
+    row.append(cp, txt); f.appendChild(row); c.appendChild(f);
+  };
+
+  if (node.kind === "text" || node.kind === "qr" || node.kind === "seal") {
+    addText("Content (\\n for newline)", parseQuoted(line).replace(/\n/g, "\\n"), v => {
+      sendTweak({ node: node.id, prop: "text", value: v.replace(/\\n/g, "\n") });
+    });
+  }
+  if (node.kind === "text") {
+    addSlider("Font Size", parseProp(line, "size", "24"), 8, 260, 1, "size");
+    addSlider("Tracking (px)", parseProp(line, "tracking", "0").replace(/px$/, ""), -8, 20, 0.5, "tracking");
+    addSlider("Line Height", parseProp(line, "line-height", "1.25"), 0.85, 2.4, 0.05, "line-height");
+    addColor("Text Color (#hex / auto / grad)", parseProp(line, "color", "#ffffff"), "color");
+    const toggles = document.createElement("div"); toggles.className = "row";
+    for (const flag of ["serif", "bold", "balance", "vertical"]) {
+      const active = new RegExp(`(?:^|\\s)${flag}(?:\\s|$)`).test(line);
+      const b = document.createElement("button");
+      b.textContent = flag;
+      if (active) { b.style.borderColor = "var(--accent)"; b.style.color = "#fff"; }
+      b.onclick = () => sendTweak({ node: node.id, prop: flag, value: active ? "false" : "true" });
+      toggles.appendChild(b);
+    }
+    c.appendChild(toggles);
+  }
+  if (node.kind === "rect" || node.kind === "col" || node.kind === "row") {
+    addColor("Background (bg)", parseProp(line, "bg", "#18181b"), "bg");
+    addSlider("Gap", parseProp(line, "gap", "0"), 0, 80, 2, "gap");
+    addSlider("Radius (r)", parseProp(line, "r", "0"), 0, 64, 2, "r");
+  }
+  addSlider("Rotate (deg)", parseProp(line, "rotate", "0").replace(/deg$/, ""), -180, 180, 1, "rotate");
+  addSlider("Skew (deg)", parseProp(line, "skew", "0").replace(/deg$/, ""), -30, 30, 1, "skew");
+
+  // Position nudge pad
+  const nf = document.createElement("div"); nf.className = "field";
+  nf.innerHTML = `<label>Position Nudge (10px · or Arrow keys)</label>`;
+  const ng = document.createElement("div"); ng.className = "nudge-grid";
+  for (const [lbl, dx, dy] of [["←", -10, 0], ["↑", 0, -10], ["↓", 0, 10], ["→", 10, 0]]) {
+    const b = document.createElement("button"); b.textContent = lbl;
+    b.onclick = () => sendTweak({ node: node.id, dx, dy });
+    ng.appendChild(b);
+  }
+  nf.appendChild(ng); c.appendChild(nf);
+
+  // Raw single-line DSL quick edit
+  addText("Raw DSL Line", line.trim(), v => {
+    const lines = state.dsl.split("\n");
+    const indent = (lines[node.line - 1] || "").match(/^ */)[0];
+    lines[node.line - 1] = indent + v;
+    state.dsl = lines.join("\n");
+    $("dslArea").value = state.dsl;
+    triggerRender(false);
+  });
+}
+
+function hitTest(clientX, clientY) {
+  const rect = $("overlay").getBoundingClientRect();
+  if (!rect.width || !rect.height) return null;
+  const x = (clientX - rect.left) * (state.size[0] / rect.width);
+  const y = (clientY - rect.top) * (state.size[1] / rect.height);
+  const hits = state.nodes.filter(n => n.w > 0 && n.h > 0 && x >= n.x && x <= n.x + n.w && y >= n.y && y <= n.y + n.h);
+  if (!hits.length) return null;
+  hits.sort((a, b) => (a.w * a.h) - (b.w * b.h));
+  return hits[0];
+}
+
+$("overlay").addEventListener("mousemove", e => {
+  const h = hitTest(e.clientX, e.clientY);
+  const hid = h ? h.id : null;
+  if (hid !== state.hoverId) { state.hoverId = hid; renderOverlay(); }
+});
+$("overlay").addEventListener("mousedown", e => {
+  const h = hitTest(e.clientX, e.clientY);
+  if (h) {
+    state.selectedId = h.id;
+    dragStart = { x: e.clientX, y: e.clientY, id: h.id };
+    renderLayers(); renderOverlay(); renderInspector();
+  }
+});
+window.addEventListener("mouseup", e => {
+  if (!dragStart) return;
+  const rect = $("overlay").getBoundingClientRect();
+  const dx = Math.round((e.clientX - dragStart.x) * (state.size[0] / Math.max(1, rect.width)));
+  const dy = Math.round((e.clientY - dragStart.y) * (state.size[1] / Math.max(1, rect.height)));
+  const id = dragStart.id;
+  dragStart = null;
+  if (Math.abs(dx) >= 3 || Math.abs(dy) >= 3) sendTweak({ node: id, dx, dy });
+});
+
+window.addEventListener("keydown", e => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+    e.preventDefault(); $("saveBtn").click(); return;
+  }
+  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+    e.preventDefault(); state.dsl = $("dslArea").value; triggerRender(false); return;
+  }
+  if (document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
+  if (!state.selectedId) return;
+  const step = e.shiftKey ? 10 : 2;
+  if (e.key === "ArrowLeft") { e.preventDefault(); sendTweak({ node: state.selectedId, dx: -step, dy: 0 }); }
+  else if (e.key === "ArrowRight") { e.preventDefault(); sendTweak({ node: state.selectedId, dx: step, dy: 0 }); }
+  else if (e.key === "ArrowUp") { e.preventDefault(); sendTweak({ node: state.selectedId, dx: 0, dy: -step }); }
+  else if (e.key === "ArrowDown") { e.preventDefault(); sendTweak({ node: state.selectedId, dx: 0, dy: step }); }
+});
+
+$("tabInsp").onclick = () => { $("tabInsp").classList.add("active"); $("tabCode").classList.remove("active"); $("paneInsp").classList.add("active"); $("paneCode").classList.remove("active"); };
+$("tabCode").onclick = () => { $("tabCode").classList.add("active"); $("tabInsp").classList.remove("active"); $("paneCode").classList.add("active"); $("paneInsp").classList.remove("active"); };
+$("dslArea").addEventListener("input", () => {
+  state.dsl = $("dslArea").value;
+  clearTimeout(renderTimer);
+  renderTimer = setTimeout(() => triggerRender(false), 320);
+});
+$("applyCodeBtn").onclick = () => { state.dsl = $("dslArea").value; triggerRender(false); };
+$("presetSel").onchange = () => triggerRender(false);
+$("strictChk").onchange = () => triggerRender(false);
+$("autofixBtn").onclick = () => triggerRender(true);
+$("saveBtn").onclick = async () => {
+  try {
+    const r = await api("/api/save", { dsl: state.dsl, preset: $("presetSel").value || null });
+    toast(r.output ? `Saved .picta & updated ${r.output.split("/").pop()}` : ("Saved " + state.file));
+  } catch (e) { toast("Save failed: " + e.message); }
+};
+
+// Drag & drop any Picta-exported .png (reads embedded picta_dsl metadata) or .picta file
+let dragDepth = 0;
+window.addEventListener("dragenter", e => { e.preventDefault(); dragDepth++; $("dropMask").classList.add("show"); });
+window.addEventListener("dragover", e => e.preventDefault());
+window.addEventListener("dragleave", () => { dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) $("dropMask").classList.remove("show"); });
+window.addEventListener("drop", async e => {
+  e.preventDefault(); dragDepth = 0; $("dropMask").classList.remove("show");
+  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (!f) return;
+  try {
+    if (f.name.toLowerCase().endsWith(".png")) {
+      const buf = await f.arrayBuffer();
+      const r = await fetch("/api/load-png", { method: "POST", body: buf });
+      const data = await r.json();
+      if (!r.ok || data.error) throw new Error(data.error || "Failed to load PNG");
+      state.selectedId = null;
+      applyRenderResult(data);
+      toast("Recovered editable layers from " + f.name);
+    } else {
+      state.dsl = await f.text();
+      $("dslArea").value = state.dsl;
+      state.selectedId = null;
+      await triggerRender(false);
+      toast("Loaded " + f.name);
+    }
+  } catch (err) { toast(err.message); }
+});
+
+// Auto-refresh seamlessly when an AI agent renders a new poster via `picta render --open`
+setInterval(async () => {
+  try {
+    const r = await api("/api/rev");
+    if (r.revision && r.revision !== state.revision) {
+      const fresh = await api("/api/state");
+      state.selectedId = null;
+      applyRenderResult(fresh);
+      toast("Loaded latest render: " + (fresh.file || ""));
+    }
+  } catch (_) {}
+}, 1200);
+
+async function doExport(format, scale, quality) {
+  try {
+    const r = await fetch("/api/export", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dsl: state.dsl, preset: $("presetSel").value || null, format, scale, quality })
+    });
+    if (!r.ok) throw new Error("Export failed");
+    const blob = await r.blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `picta_export_${scale}x.${format}`;
+    a.click();
+    toast(`Exported ${format.toUpperCase()} (${scale}x)`);
+  } catch (e) { toast(e.message); }
+}
+$("exportPngBtn").onclick = () => doExport("png", 1, 90);
+$("exportJpgBtn").onclick = () => doExport("jpg", 2, 88);
+
+api("/api/state").then(applyRenderResult).catch(e => { $("diagSummary").textContent = e.message; });
+</script>
+</body>
+</html>

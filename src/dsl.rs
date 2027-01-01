@@ -69,6 +69,12 @@ pub enum Background {
         colors: Vec<Color>,
         angle_deg: f32,
     },
+    RadialGrad {
+        colors: Vec<Color>,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+    },
 }
 
 impl Background {
@@ -106,6 +112,37 @@ impl Background {
                 .map(|c| Color::parse(c))
                 .collect::<Result<_, _>>()?;
             return Ok(Self::LinearGrad { colors, angle_deg });
+        }
+        if let Some(inner) = trimmed.strip_prefix("radial(").and_then(|v| v.strip_suffix(')')) {
+            let normalized = inner.replace("->", ",");
+            let parts: Vec<&str> = normalized
+                .split(',')
+                .map(|p| p.trim())
+                .filter(|p| !p.is_empty())
+                .collect();
+            let mut colors = Vec::new();
+            let mut nums = Vec::new();
+            for p in parts {
+                if p.starts_with('#') {
+                    colors.push(Color::parse(p)?);
+                } else {
+                    let num_str = p.strip_suffix('%').unwrap_or(p);
+                    let mut v = num_str
+                        .parse::<f32>()
+                        .map_err(|_| format!("invalid radial param '{p}'"))?;
+                    if p.ends_with('%') {
+                        v /= 100.0;
+                    }
+                    nums.push(v);
+                }
+            }
+            if colors.len() < 2 {
+                return Err(format!("invalid radial gradient '{s}', need at least 2 colors"));
+            }
+            let cx = nums.first().copied().unwrap_or(0.5).clamp(-0.5, 1.5);
+            let cy = nums.get(1).copied().unwrap_or(0.5).clamp(-0.5, 1.5);
+            let radius = nums.get(2).copied().unwrap_or(0.75).clamp(0.05, 2.5);
+            return Ok(Self::RadialGrad { colors, cx, cy, radius });
         }
         Color::parse(trimmed).map(Self::Solid)
     }
@@ -269,9 +306,13 @@ pub enum Fit {
     Fill,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TextColor {
     Fixed(Color),
+    Grad {
+        colors: Vec<Color>,
+        angle_deg: f32,
+    },
     Auto,
 }
 
@@ -326,6 +367,12 @@ pub enum BlendKind {
     Screen,
     Overlay,
     SoftLight,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    Difference,
 }
 
 impl BlendKind {
@@ -336,8 +383,14 @@ impl BlendKind {
             "screen" => Ok(Self::Screen),
             "overlay" => Ok(Self::Overlay),
             "soft-light" | "soft_light" | "softlight" => Ok(Self::SoftLight),
+            "darken" => Ok(Self::Darken),
+            "lighten" => Ok(Self::Lighten),
+            "color-dodge" | "color_dodge" => Ok(Self::ColorDodge),
+            "color-burn" | "color_burn" => Ok(Self::ColorBurn),
+            "hard-light" | "hard_light" => Ok(Self::HardLight),
+            "difference" | "diff" => Ok(Self::Difference),
             _ => Err(format!(
-                "unknown blend '{s}' (expected normal|multiply|screen|overlay|soft-light)"
+                "unknown blend '{s}' (expected normal|multiply|screen|overlay|soft-light|darken|lighten|color-dodge|color-burn|hard-light|difference)"
             )),
         }
     }
@@ -423,10 +476,55 @@ pub enum Filter {
     Saturate(f32),
     Warmth(f32),
     Mask(MaskShape),
+    MaskImg {
+        path: String,
+        invert: bool,
+    },
     Frame {
         kind: FrameKind,
         bg: Option<Color>,
     },
+    MotionBlur {
+        angle_deg: f32,
+        dist: f32,
+    },
+    Chromatic {
+        dx: f32,
+        dy: f32,
+    },
+    Halftone {
+        cell: f32,
+        angle_deg: f32,
+    },
+    GradientMap(Vec<Color>),
+    Glow {
+        radius: f32,
+        color: Color,
+    },
+    ChromaKey {
+        color: Color,
+        tolerance: f32,
+        feather: f32,
+    },
+    RimLight {
+        color: Color,
+        dir: Option<Direction>,
+        width: f32,
+        strength: f32,
+    },
+    FillImg {
+        path: String,
+        fit: Fit,
+    },
+    Vibrance(f32),
+    Levels {
+        in_black: f32,
+        gamma: f32,
+        in_white: f32,
+        out_black: f32,
+        out_white: f32,
+    },
+    Sharpen(f32),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -446,6 +544,10 @@ pub struct CommonProps {
     pub margin: Edges,
     pub blend: BlendKind,
     pub rotate: f32,
+    pub skew: f32,
+    pub scale_x: f32,
+    pub decorative: bool,
+    pub clip_prev: bool,
     pub filters: Vec<Filter>,
 }
 
@@ -461,6 +563,10 @@ impl Default for CommonProps {
             margin: Edges::default(),
             blend: BlendKind::Normal,
             rotate: 0.0,
+            skew: 0.0,
+            scale_x: 1.0,
+            decorative: false,
+            clip_prev: false,
             filters: Vec::new(),
         }
     }
@@ -561,6 +667,7 @@ pub enum NodeKind {
         radius: f32,
         rough: bool,
     },
+    Adjust,
 }
 
 #[derive(Debug, Clone)]
@@ -634,6 +741,14 @@ fn scale_node(n: &mut Node, s: f32) {
                 *dy *= s;
                 *blur *= s;
             }
+            Filter::Glow { radius, .. } => *radius *= s,
+            Filter::MotionBlur { dist, .. } => *dist *= s,
+            Filter::Chromatic { dx, dy } => {
+                *dx *= s;
+                *dy *= s;
+            }
+            Filter::Halftone { cell, .. } => *cell *= s,
+            Filter::RimLight { width, .. } => *width *= s,
             _ => {}
         }
     }
@@ -667,6 +782,7 @@ fn scale_node(n: &mut Node, s: f32) {
                 *radius *= s;
             }
         }
+        NodeKind::Adjust => {}
     }
     for c in &mut n.children {
         scale_node(c, s);
@@ -751,7 +867,7 @@ fn parse_canvas_line(line: &str, line_no: usize) -> Result<(u32, u32, Background
     let (w, h) = parse_size_or_preset(size_tok).map_err(|e| format!("line {line_no}: {e}"))?;
     let mut bg = Background::Solid(Color::TRANSPARENT);
     for tok in &tokens[2..] {
-        if tok.starts_with('#') || tok.starts_with("grad(") {
+        if tok.starts_with('#') || tok.starts_with("grad(") || tok.starts_with("radial(") {
             bg = Background::parse(tok).map_err(|e| format!("line {line_no}: {e}"))?;
         } else if let Some(val) = tok.strip_prefix("bg=") {
             bg = Background::parse(val).map_err(|e| format!("line {line_no}: {e}"))?;
@@ -934,6 +1050,13 @@ fn parse_node_line(
                 } else if let Some(v) = tok.strip_prefix("color=") {
                     color = if v == "auto" {
                         TextColor::Auto
+                    } else if v.starts_with("grad(") {
+                        match Background::parse(v).map_err(|e| format!("line {line_no}: {e}"))? {
+                            Background::LinearGrad { colors, angle_deg } => {
+                                TextColor::Grad { colors, angle_deg }
+                            }
+                            _ => return Err(format!("line {line_no}: invalid text gradient '{v}'")),
+                        }
                     } else {
                         TextColor::Fixed(Color::parse(v).map_err(|e| format!("line {line_no}: {e}"))?)
                     };
@@ -1015,6 +1138,13 @@ fn parse_node_line(
                 } else if let Some(v) = tok.strip_prefix("color=") {
                     color = if v == "auto" {
                         TextColor::Auto
+                    } else if v.starts_with("grad(") {
+                        match Background::parse(v).map_err(|e| format!("line {line_no}: {e}"))? {
+                            Background::LinearGrad { colors, angle_deg } => {
+                                TextColor::Grad { colors, angle_deg }
+                            }
+                            _ => return Err(format!("line {line_no}: invalid text gradient '{v}'")),
+                        }
                     } else {
                         TextColor::Fixed(Color::parse(v).map_err(|e| format!("line {line_no}: {e}"))?)
                     };
@@ -1150,6 +1280,13 @@ fn parse_node_line(
             }
             NodeKind::Seal { content, size, color, style, radius, rough }
         }
+        "adjust" => {
+            common.decorative = true;
+            for tok in &tokens[1..] {
+                parse_common(tok, line_no, &mut common, &mut custom_id)?;
+            }
+            NodeKind::Adjust
+        }
         other => return Err(format!("line {line_no}: unknown node type '{other}'")),
     };
 
@@ -1164,6 +1301,7 @@ fn parse_node_line(
         "bar" => "bar",
         "qr" => "qr",
         "seal" => "seal",
+        "adjust" => "adjust",
         _ => unreachable!(),
     };
     let count = counters.entry(tag_static).or_insert(0);
@@ -1238,6 +1376,15 @@ fn parse_common(
     } else if let Some(v) = tok.strip_prefix("rotate=") {
         let deg_str = v.strip_suffix("deg").unwrap_or(v);
         common.rotate = parse_f32(deg_str, "rotate", line_no)?;
+    } else if let Some(v) = tok.strip_prefix("skew=") {
+        let deg_str = v.strip_suffix("deg").unwrap_or(v);
+        common.skew = parse_f32(deg_str, "skew", line_no)?.clamp(-60.0, 60.0);
+    } else if let Some(v) = tok.strip_prefix("scale-x=") {
+        common.scale_x = parse_f32(v, "scale-x", line_no)?.clamp(0.25, 3.0);
+    } else if tok == "decorative" {
+        common.decorative = true;
+    } else if tok == "clip-prev" || tok == "clip_prev" {
+        common.clip_prev = true;
     } else if let Some(v) = tok.strip_prefix("id=") {
         *custom_id = Some(v.to_string());
     } else {
@@ -1427,6 +1574,157 @@ fn parse_filter(seg: &str, line_no: usize) -> Result<Filter, String> {
                 .first()
                 .ok_or_else(|| format!("line {line_no}: mask(circle|arch|pill) requires 1 arg"))?;
             Ok(Filter::Mask(MaskShape::parse(shape).map_err(|e| format!("line {line_no}: {e}"))?))
+        }
+        "mask_img" => {
+            let raw_p = args
+                .first()
+                .ok_or_else(|| format!("line {line_no}: mask_img(\"path\"[, invert]) requires path"))?;
+            let path = raw_p.trim_matches('"').to_string();
+            let invert = args.get(1).copied() == Some("invert");
+            Ok(Filter::MaskImg { path, invert })
+        }
+        "motion_blur" => {
+            let angle_deg = match args.first().copied() {
+                Some(v) => parse_f32(v.strip_suffix("deg").unwrap_or(v), "motion_blur angle", line_no)?,
+                None => 0.0,
+            };
+            let dist = match args.get(1).copied() {
+                Some(v) => parse_f32(v, "motion_blur dist", line_no)?.clamp(0.0, 120.0),
+                None => 18.0,
+            };
+            Ok(Filter::MotionBlur { angle_deg, dist })
+        }
+        "chromatic" => {
+            let dx = match args.first().copied() {
+                Some(v) => parse_f32(v, "chromatic dx", line_no)?.clamp(-40.0, 40.0),
+                None => 4.0,
+            };
+            let dy = match args.get(1).copied() {
+                Some(v) => parse_f32(v, "chromatic dy", line_no)?.clamp(-40.0, 40.0),
+                None => 0.0,
+            };
+            Ok(Filter::Chromatic { dx, dy })
+        }
+        "halftone" => {
+            let cell = match args.first().copied() {
+                Some(v) => parse_f32(v, "halftone cell", line_no)?.clamp(3.0, 32.0),
+                None => 6.0,
+            };
+            let angle_deg = match args.get(1).copied() {
+                Some(v) => parse_f32(v.strip_suffix("deg").unwrap_or(v), "halftone angle", line_no)?,
+                None => 45.0,
+            };
+            Ok(Filter::Halftone { cell, angle_deg })
+        }
+        "gradient_map" => {
+            let normalized = args_str.replace("->", ",");
+            let cols: Vec<Color> = normalized
+                .split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|c| Color::parse(c).map_err(|e| format!("line {line_no}: {e}")))
+                .collect::<Result<_, _>>()?;
+            if cols.len() < 2 {
+                return Err(format!(
+                    "line {line_no}: gradient_map(#dark, #mid, #light) requires >=2 colors"
+                ));
+            }
+            Ok(Filter::GradientMap(cols))
+        }
+        "glow" => {
+            let radius = match args.first().copied() {
+                Some(v) => parse_f32(v, "glow radius", line_no)?.clamp(1.0, 80.0),
+                None => 24.0,
+            };
+            let color = match args.get(1).copied() {
+                Some(c) => Color::parse(c).map_err(|e| format!("line {line_no}: {e}"))?,
+                None => Color { r: 255, g: 255, b: 255, a: 140 },
+            };
+            Ok(Filter::Glow { radius, color })
+        }
+        "chroma_key" => {
+            let color = match args.first().copied() {
+                Some(c) => Color::parse(c).map_err(|e| format!("line {line_no}: {e}"))?,
+                None => Color { r: 0, g: 255, b: 0, a: 255 },
+            };
+            let tolerance = match args.get(1).copied() {
+                Some(v) => parse_f32(v, "chroma_key tolerance", line_no)?.clamp(0.02, 0.9),
+                None => 0.34,
+            };
+            let feather = match args.get(2).copied() {
+                Some(v) => parse_f32(v, "chroma_key feather", line_no)?.clamp(0.01, 0.5),
+                None => 0.14,
+            };
+            Ok(Filter::ChromaKey { color, tolerance, feather })
+        }
+        "rim_light" => {
+            let color = match args.first().copied() {
+                Some(c) => Color::parse(c).map_err(|e| format!("line {line_no}: {e}"))?,
+                None => Color { r: 255, g: 255, b: 255, a: 220 },
+            };
+            let dir = match args.get(1).copied() {
+                None | Some("all") => None,
+                Some(d) => Some(Direction::parse(d).map_err(|e| format!("line {line_no}: {e}"))?),
+            };
+            let width = match args.get(2).copied() {
+                Some(v) => parse_f32(v, "rim_light width", line_no)?.clamp(1.0, 48.0),
+                None => 10.0,
+            };
+            let strength = match args.get(3).copied() {
+                Some(v) => parse_f32(v, "rim_light strength", line_no)?.clamp(0.05, 1.5),
+                None => 0.85,
+            };
+            Ok(Filter::RimLight { color, dir, width, strength })
+        }
+        "fill_img" => {
+            let raw_p = args
+                .first()
+                .ok_or_else(|| format!("line {line_no}: fill_img(\"path\"[, cover|contain|fill]) requires path"))?;
+            let path = raw_p.trim_matches('"').to_string();
+            let fit = match args.get(1).copied() {
+                None | Some("cover") => Fit::Cover,
+                Some("contain") => Fit::Contain,
+                Some("fill") => Fit::Fill,
+                Some(other) => return Err(format!("line {line_no}: unknown fill_img fit '{other}'")),
+            };
+            Ok(Filter::FillImg { path, fit })
+        }
+        "vibrance" => {
+            let v = match args.first().copied() {
+                Some(s) => parse_f32(s, "vibrance", line_no)?.clamp(-1.0, 1.5),
+                None => 0.25,
+            };
+            Ok(Filter::Vibrance(v))
+        }
+        "levels" => {
+            let in_black = match args.first().copied() {
+                Some(s) => parse_f32(s, "levels black", line_no)?.clamp(0.0, 0.95),
+                None => 0.0,
+            };
+            let gamma = match args.get(1).copied() {
+                Some(s) => parse_f32(s, "levels gamma", line_no)?.clamp(0.1, 5.0),
+                None => 1.0,
+            };
+            let in_white = match args.get(2).copied() {
+                Some(s) => parse_f32(s, "levels white", line_no)?.clamp(in_black + 0.02, 1.0),
+                None => 1.0,
+            };
+            let out_black = match args.get(3).copied() {
+                Some(s) => parse_f32(s, "levels out_black", line_no)?.clamp(0.0, 0.95),
+                None => 0.0,
+            };
+            let out_white = match args.get(4).copied() {
+                Some(s) => parse_f32(s, "levels out_white", line_no)?.clamp(out_black + 0.02, 1.0),
+                None => 1.0,
+            };
+            Ok(Filter::Levels { in_black, gamma, in_white, out_black, out_white })
+        }
+        "sharpen" => {
+            let a = match args.first().copied() {
+                Some(s) => parse_f32(s, "sharpen amount", line_no)?.clamp(0.0, 3.0),
+                None => 0.6,
+            };
+            Ok(Filter::Sharpen(a))
         }
         "frame" => {
             let kind = match args.first().copied() {

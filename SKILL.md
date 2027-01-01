@@ -22,29 +22,30 @@ Presets, recipes, and aesthetic Oracle `hint`s exist to raise the floor and help
    - MCP: `probe(path, base_dir?, scaffold?)` or `explore(path, title, output, ...)`
 2. Write DSL (2-space indentation, root line must be `canvas WxH|preset [#bg|grad(...)]`; optional top-level `let k = v` and `---` multi-page separators). Prefer `focus=auto`, `@auto*`, `balance`, `color=auto`, `fit`, and `| scrim(auto)` so output passes WCAG, bounds, and aesthetics on Turn 1.
 3. Run via CLI or MCP:
-   - CLI: `picta render spec.picta -o out.png|.jpg|.webp [--debug dbg.png] [--presets og,xhs,square] [--var k=v] [--scale 2] [--quality 85] [--autofix] [--contact-sheet sheet.png] [--strict]` (use `-` for stdin), `picta inspect ...`, or `picta batch tpl.picta --data rows.jsonl|csv --out-dir out/`
-   - MCP: `render(dsl, output, debug_output?, base_dir?, preset?, vars?, scale?, quality?, autofix?, strict?)` or `inspect(...)`
+   - CLI: `picta render spec.picta -o out.png|.jpg|.webp [--presets ...] [--var k=v] [--scale 2] [--quality 85] [--autofix] [--contact-sheet sheet.png] [--strict]`, `picta tweak spec.picta --set id.prop=val --nudge id=dx,dy [-i] [-o out.png]`, `picta watch spec.picta -o out.png`, `picta studio spec.picta`, `picta batch ...`
+   - MCP: `render(...)`, `inspect(...)`, `tweak(dsl, sets?, nudges?, output?)`, `probe(...)`, `explore(...)` (use `tweak` for surgical micro-edits instead of regenerating the entire DSL!)
 4. Check returned JSON `status` and `diagnostics`:
-   - `"ok"` → passes hard checks (review any `"hint"` aesthetic suggestions if you want extra polish, or pass `--strict`).
-   - `"warning"` / `"error"` → apply the quantitative `diagnostics[].fix` and re-render. If layout is still unclear, pass `--debug dbg.png` (red = error/warning, amber = hint, cyan = clean) and view it.
+   - `"warning"` / `"error"` → apply the quantitative `diagnostics[].fix` (or pass `--autofix` / `tweak`) and re-render. If layout is still unclear, pass `--debug dbg.png` and view it.
+   - `"ok"` → **on the final finished render of each round, pass `--open` (CLI) or `open: true` (MCP)** so Picta Studio automatically pops open (or silently live-refreshes the existing Studio tab on `127.0.0.1:7331`) in the user's browser — letting the user fine-tune typography, color, or spacing visually without ever touching a terminal, while saving directly back to both `.picta` and the output image! (Every exported `.png` also embeds its `picta_dsl` metadata chunk so users can drag any Picta PNG back into Studio later.)
 
 ## DSL Reference
 
-### Primitives (10)
-- `canvas WxH|preset [#hex|grad(#a,#b[,angle])]` — required root (line 1, column 0). Presets: `og`, `xhs`, `bili`, `square`, `story`, `poster`, `portrait`, `wechat`, `banner`, `a4`. Separate multi-page decks with `---` and declare shared variables with `let k = v` + `{{k|default}}`.
+### Primitives (11)
+- `canvas WxH|preset [#hex|grad(#a,#b[,angle])|radial(#c,#e[,cx,cy,r])]` — required root (line 1, column 0). Presets: `og`, `xhs`, `bili`, `square`, `story`, `poster`, `portrait`, `wechat`, `banner`, `a4`. Separate multi-page decks with `---` and declare shared variables with `let k = v` + `{{k|default}}`.
 - `col` / `row` / `rect` — Flexbox containers (`rect` stacks vertically like `col` if it has children).
-  - Props: `pad`, `gap`, `align`, `justify`, `w`, `h`, `max-w`, `max-h`, `grow[=N]`, `bg`, `r`, `border`, `clip`, `blend=normal|multiply|screen|overlay|soft-light`, `rotate=<deg>`, `@anchor`, `margin`, `id`.
+  - Props: `pad`, `gap`, `align`, `justify`, `w`, `h`, `max-w`, `max-h`, `grow[=N]`, `bg=#hex|grad(...)|radial(...)`, `r`, `border`, `clip`, `blend=normal|multiply|screen|overlay|soft-light|darken|lighten|color-dodge|color-burn|hard-light|difference`, `rotate=<deg>`, `skew=<deg>`, `scale-x=<f>`, `decorative`, `clip-prev`, `@anchor`, `margin`, `id`.
 - `img "path"` — PNG/JPG/WebP.
-  - Props: `fit=cover|contain|fill`, `focus=auto|center|top|bottom|left|right`, `w`, `h`, `blend`, `rotate`, `@anchor`, `margin`, `id`.
+  - Props: `fit=cover|contain|fill`, `focus=auto|center|top|bottom|left|right`, `w`, `h`, `blend`, `rotate`, `skew`, `scale-x`, `decorative`, `clip-prev`, `@anchor`, `margin`, `id`.
   - Direct child of `canvas` with no `@anchor`/`w`/`h` fills the canvas as a background layer.
 - `text "content"` — auto-wrapping text (`\n`, `**accent/bold**`, `==highlight==`, and automatic Pangu CJK-Latin spacing; pass `raw` to disable Pangu).
-  - Props: `size=N`, `fit` / `min-size=N`, `balance`, `vertical`, `color=#hex|auto`, `accent=#hex`, `mark=#hex`, `stroke=#hex[:width]`, `outline[=#hex[:width]]`, `weight=thin|light|regular|medium|semibold|bold|black`, `serif`, `tracking=N|Nem`, `align=left|center|right`, `font="Family or /path.ttf"`, `line-height=1.25`, `blend`, `rotate`, `w`, `max-w`, `max-h`, `@anchor`, `margin`, `id`.
+  - Props: `size=N`, `fit` / `min-size=N`, `balance`, `vertical`, `color=#hex|grad(...)|auto`, `accent=#hex`, `mark=#hex`, `stroke=#hex[:width]`, `outline[=#hex[:width]]`, `weight=thin|light|regular|medium|semibold|bold|black`, `serif`, `tracking=N|Nem`, `align=left|center|right`, `font="Family or /path.ttf"`, `line-height=1.25`, `blend`, `rotate`, `skew`, `scale-x`, `decorative`, `clip-prev`, `w`, `max-w`, `max-h`, `@anchor`, `margin`, `id`.
 - `icon <name>` or `icon path="M..."` — 30 built-in monochrome vector icons (`check`, `x`, `plus`, `minus`, `arrow-right`, `arrow-left`, `arrow-up`, `arrow-down`, `arrow-up-right`, `chevron-right`, `star`, `heart`, `bolt`, `sparkle`, `flame`, `clock`, `calendar`, `chart`, `trending-up`, `code`, `terminal`, `shield`, `lock`, `globe`, `search`, `layers`, `eye`, `info`, `alert`, `award`) + custom 24×24 SVG path escape hatch.
   - Props: `size=24`, `color=#hex|auto`, `stroke=2`, `fill`, `blend`, `rotate`, `@anchor`, `margin`, `id`.
 - `sparkline v1,v2,...` — vector trend line / area sparkline. Props: `w`, `h`, `color`, `fill`, `stroke`, `smooth`, `dots`, `blend`, `rotate`, `@anchor`, `margin`, `id`.
 - `bar <0..1|N%|A/B>` — horizontal progress / comparison bar. Props: `w`, `h`, `color`, `track`, `r`, `blend`, `rotate`, `@anchor`, `margin`, `id`.
 - `qr "payload"` — pure-Rust ISO/IEC 18004 scannable QR code. Props: `size=120`, `color=#18181b`, `bg=#ffffff|none`, `dots`, `quiet=2`, `r=6`, `blend`, `rotate`, `@anchor`, `margin`, `id`.
 - `seal "印文"` — traditional Chinese/Japanese square chop stamp (1–4 chars). Props: `size=56`, `color=#b83220eb`, `style=baiwen|zhuwen` (shorthands `baiwen`/`zhuwen`), `r=4`, `rough`/`clean`, `blend`, `rotate`, `@anchor`, `margin`, `id`.
+- `adjust | ...` — non-destructive global adjustment layer applying its filter stack across all previously rendered layers.
 
 ### Semantic Anchors (`@anchor`)
 Overlay relative to parent (excluded from sibling flex flow):
@@ -72,8 +73,17 @@ Chainable left-to-right on `img`, `rect`, `col`, or `row`:
 - `grain([strength])` — subtle deterministic film grain (default `0.035`)
 - `duotone(#dark, #light)` — maps luminance between two ink tones
 - `vignette([strength])` — smooth radial lens darkening (default `0.45`)
-- `contrast(factor)` / `saturate(factor)` / `warmth(-1..1)` — darkroom color grading
+- `contrast(factor)` / `saturate(factor)` / `warmth(-1..1)` / `vibrance(-1..1)` / `levels(b, g, w[, ob, ow])` / `sharpen([amount])` — darkroom color grading & sharpening
+- `fill_img("photo.jpg"[, cover|contain|fill])` — fills any node's alpha silhouette (e.g. display text) with a photograph/texture clipping mask
 - `mask(circle|arch|pill)` — geometric alpha masking
+- `mask_img("mask.png"[, invert])` — external depth/cutout mask for 3-layer subject-over-text sandwiches
+- `chroma_key(#hex[, tol[, feather]])` — edge-feathered solid-backdrop keying with spill suppression
+- `rim_light(#hex[, left|right|top|bottom|all[, width[, strength]]])` — directional rim lighting around cutout silhouettes
+- `motion_blur(angle, dist)` — directional speed blur
+- `chromatic([dx[, dy]])` — RGB chromatic aberration shift
+- `halftone([cell[, angle]])` — graphic halftone dot screen
+- `gradient_map(#dark, #mid, #light)` — multi-stop luminance color grading
+- `glow([radius[, #hex]])` — silhouette-accurate outer glow (Screen blended behind text or cutouts)
 - `frame(mac|browser|phone[, #bg])` — restrained device/window framing for screenshots
 - `scrim(auto|0..1)` — (on `text`) paints minimum dark/light rounded scrim behind text when WCAG contrast is too low
 

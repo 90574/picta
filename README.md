@@ -15,7 +15,9 @@ Image generators excel at lighting and texture, but break Chinese/Latin typograp
 | **ImageMagick CLI** | ~100 MB+ external delegates | Manual pixel math & fragile `-gravity` stack | Silent visual failures |
 | **Headless Chromium** | ~300 MB+ browser runtime | Full CSS (heavy cold start) | Requires vision-model screenshots |
 | **Raw SVG** | Lightweight | No auto-wrap / no Flexbox (blind `x,y` guessing) | Clipping & overlap unseen |
-| **Picta** | **~3.8 MB single binary** | **`taffy` Flexbox + print typography (`serif`, `vertical`, `pangu`, `outline`, `tracking`, `blend`, `rotate`) + `qr` / `seal` + `@auto`** | **Deterministic pixel, WCAG & aesthetic JSON oracle + `--autofix`** |
+| **Picta** | **~3.8 MB single binary** | **`taffy` Flexbox + print & kinetic typography (`serif`, `vertical`, `pangu`, `skew`, `color=grad(...)`, `outline`) + 3-layer cutout compositing (`chroma_key`, `mask_img`, `rim_light`, `radial`, `glow`) + `qr` / `seal`** | **Deterministic pixel, WCAG & aesthetic JSON oracle + `--autofix`** |
+
+![Picta v0.5 F1 Night Race Champion Poster](examples/v05_f1_champion.png)
 
 ![Picta v0.4 Commercial & Print Poster](examples/v04_poster_showcase.png)
 
@@ -49,6 +51,18 @@ cargo build --release --no-default-features
 
 ### Quick CLI Check
 ```bash
+# Render and auto-open (or live-refresh) Picta Studio in your browser — zero terminal tweaking needed!
+picta render examples/v05_f1_champion.picta -o out.png --strict --open
+
+# Or drag ANY Picta-exported .png back into Picta Studio to recover all editable layers (embedded picta_dsl metadata)
+picta studio out.png
+
+# Surgical CLI micro-edits without opening a browser or rewriting the whole file
+picta tweak examples/v05_f1_champion.picta --set text#4.size=96 --nudge text#4=0,12 -i -o out.png --strict
+
+# Live file-save hot-reload loop for editor split-screen workflows
+picta watch examples/v05_f1_champion.picta -o out.png --strict
+
 # Render a poster at 2x Retina JPEG with --autofix and --strict Oracle
 picta render examples/v04_poster_showcase.picta -o out.jpg --scale 2 --quality 85 --autofix --strict
 
@@ -85,7 +99,7 @@ cp SKILL.md ~/.claude/skills/picta/SKILL.md
 ```
 
 ### 2. Connect as an MCP Server (Zero-Install Protocol)
-Picta exposes **4 minimal tools** (`render`, `inspect`, `probe`, `explore`) over synchronous stdio JSON-RPC 2.0:
+Picta exposes **5 minimal tools** (`render`, `inspect`, `probe`, `explore`, `tweak`) over synchronous stdio JSON-RPC 2.0 (pass `--root /path/to/workspace` to enforce a directory sandbox):
 ```json
 {
   "mcpServers": {
@@ -101,8 +115,9 @@ Picta exposes **4 minimal tools** (`render`, `inspect`, `probe`, `explore`) over
 MCP tool signatures:
 - `probe({ path, base_dir?, scaffold?: true | "auto" | "vertical" | "cinema" })` — deterministic palette + 3×3 quiet zones + optional editable DSL scaffold (0 vision tokens).
 - `explore({ path, title, subtitle?, output, base_dir?, preset?, quality? })` — renders 4 distinct directions into a 2×2 numbered contact sheet and returns all 4 editable DSLs.
-- `inspect({ dsl, base_dir?, preset?, vars?, scale?, autofix?, strict? })` — layout boxes + Oracle diagnostics in memory.
-- `render({ dsl, output, debug_output?, base_dir?, preset?, vars?, scale?, quality?, autofix?, strict? })` — renders PNG/JPG/WebP + returns diagnostic JSON.
+- `inspect({ dsl, base_dir?, preset?, vars?, scale?, autofix?, strict? })` — layout boxes (with source line numbers) + Oracle diagnostics in memory.
+- `tweak({ dsl, sets?, nudges?, output?, base_dir?, preset?, strict? })` — surgically patch node properties or nudge positions by node ID without regenerating the full DSL.
+- `render({ dsl, output, debug_output?, base_dir?, preset?, vars?, scale?, quality?, autofix?, open?, strict? })` — renders PNG/JPG/WebP (embedding `picta_dsl` metadata inside PNGs) + returns diagnostic JSON; pass `open: true` on the final render to pop open or live-refresh Picta Studio automatically without blocking.
 
 ### 3. Copy-Paste Instructions for Any AI / 给 AI 直接复制的说明词
 If your agent does not support Skills or MCP, paste this block into your prompt or project `AGENTS.md` / `CLAUDE.md`:
@@ -131,12 +146,13 @@ canvas poster #d8dce0
 
 ![Picta AI Slop vs Print Typography](examples/v02_human_vs_ai.png)
 
-- **10 Primitives**: `canvas`, `col`, `row`, `rect`, `img`, `text`, **`icon`** (30 built-in 24×24 icons + custom SVG `path="M..."`), **`sparkline`**, **`bar`**, pure-Rust scannable **`qr`** (ISO/IEC 18004, square or `dots` style), and traditional vermilion **`seal`** (`baiwen` / `zhuwen`)
+- **11 Primitives**: `canvas`, `col`, `row`, `rect`, `img`, `text`, **`icon`** (30 built-in 24×24 icons + custom SVG `path="M..."`), **`sparkline`**, **`bar`**, pure-Rust scannable **`qr`**, traditional vermilion **`seal`**, and global non-destructive **`adjust`** layers
+- **Zero-External-App & Zero-Terminal Fine-Tuning**: **`picta render --open`** (or MCP `open: true` / `PICTA_OPEN=1`) non-blockingly opens or live-refreshes a single-instance **`picta studio`** tab (`127.0.0.1:7331`, synced `.picta` + output image saves, 30-min idle auto-exit), every exported PNG embeds its **`picta_dsl` `iTXt` metadata** for ComfyUI-style drag-and-drop layer recovery, plus **`picta tweak`** (surgical node-ID CLI/MCP patching) and **`picta watch`** (hot-reload on save)
 - **10 Canvas Presets & Production Export**: `og`, `xhs`, `bili`, `square`, `story`, `poster`, `portrait`, `wechat`, `banner`, `a4` — plus one-command `--presets`, Retina `--scale 2`, JPEG `--quality`, PNG/JPG/WebP auto-encoding, multi-page `---` decks + `--contact-sheet`, `{{var}}` templates, `picta batch` (CSV/JSONL), `picta explore` (2×2 4-direction sheet), and `--autofix`
 - **Smart Composition**: `taffy` Flexbox + 10 explicit anchors + 5 smart auto-avoidance anchors (`@auto`, `@auto-top/bottom/left/right`) + saliency-aware `img focus=auto` cover cropping
 - **Image-Harmonized Palette**: `palette(dominant|accent|dark|light[, alpha])` pulls cohesive surface & accent tokens directly from the photograph into any color slot
-- **Print Typography & Blending**: automatic **Pangu CJK-Latin micro-spacing** (opt-out `raw`), `vertical` right-to-left CJK columns, `serif`, multi-level `weight`, `tracking`, `balance`, hollow/stroked `outline` / `stroke`, `blend=multiply|screen|overlay|soft-light`, `rotate=<deg>`, inline `**accent**` & `==highlight==`, `color=auto`, `fit`, and `| scrim(auto)`
-- **Darkroom, Mask & Device Filters**: linear gradients `grad(#a,#b,135deg)` + 18 pipe filters (`blur`, `dim`, `tint`, `opacity`, `round`, `grayscale`, `fade`, `glass`, `shadow`, `grain`, `duotone`, `vignette`, `contrast`, `saturate`, `warmth`, `mask(circle|arch|pill)`, `frame(mac|browser|phone)`, `scrim`)
+- **Print, Kinetic & Display Typography**: automatic **Pangu CJK-Latin micro-spacing** (opt-out `raw`), `vertical` right-to-left CJK columns, `serif`, multi-level `weight`, `tracking`, `balance`, metallic/gradient text `color=grad(...)`, photo-filled clipping mask `fill_img(...)`, sibling `clip-prev`, hollow/stroked `outline` / `stroke`, 11 blend modes (`multiply`, `screen`, `overlay`, `soft-light`, `difference`, `color-dodge`, etc.), `rotate`, `skew`, `scale-x`, `decorative` edge-bleeding depth layers, inline `**accent**` & `==highlight==`, `color=auto`, `fit`, and `| scrim(auto)`
+- **Headless PS Compositor & Darkroom Filters (29 filters)**: linear `grad(...)` & spotlight `radial(...)` backgrounds + `blur`, `dim`, `tint`, `opacity`, `round`, `grayscale`, `fade`, `glass`, `shadow`, `grain`, `duotone`, `vignette`, `contrast`, `saturate`, `warmth`, `vibrance`, `levels`, `sharpen`, `fill_img`, `mask(circle|arch|pill)`, `mask_img("depth.png")`, `chroma_key(#00ff00)`, `rim_light(#color, dir)`, `motion_blur(angle, dist)`, `chromatic(dx, dy)`, `halftone(cell, angle)`, `gradient_map(#a,#b,#c)`, `glow(radius, #color)`, `frame(mac|browser|phone)`, `scrim`
 - **Reference Scaffold (`probe --scaffold`)**: deterministically infers palette, background style, and layout archetype (`auto`, `vertical`, `cinema`) into an editable Picta DSL skeleton
 
 ---
