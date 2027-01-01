@@ -271,6 +271,11 @@ fn call_tool(params: &Value, font_ctx: &mut FontCtx, root: Option<&Path>) -> Val
             let open_studio = args.get("open").and_then(|v| v.as_bool()).unwrap_or(false);
             let scale = args.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
             let quality = args.get("quality").and_then(|v| v.as_u64()).unwrap_or(90).clamp(1, 100) as u8;
+            let at_time = args.get("at").and_then(|v| v.as_f64()).map(|v| v as f32);
+            let storyboard = args.get("storyboard").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let fps_override = args.get("fps").and_then(|v| v.as_u64()).map(|v| v as u32);
+            let motion_blur = args.get("motion_blur").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            let draft = args.get("draft").and_then(|v| v.as_bool()).unwrap_or(false);
             let vars = parse_vars(args.get("vars"));
             let preset = args
                 .get("preset")
@@ -283,6 +288,45 @@ fn call_tool(params: &Value, font_ctx: &mut FontCtx, root: Option<&Path>) -> Val
                     let safe_out = guard_path(Path::new(output), root);
                     let safe_dbg = debug.map(|d| guard_path(Path::new(d), root)).transpose();
                     match (safe_base, safe_out, safe_dbg) {
+                        (Ok(b), Ok(o), Ok(d)) if crate::timeline::is_timeline_dsl(dsl_src) => {
+                            let _ = d;
+                            if let Some(n) = storyboard {
+                                crate::timeline::render_timeline_storyboard(
+                                    dsl_src, &b, n, size_override, strict, Some(&vars), font_ctx,
+                                )
+                                .and_then(|(mut rep, sheet)| {
+                                    crate::render::save_pixmap_with_quality(&sheet, &o, quality)?;
+                                    rep["output"] = Value::String(o.display().to_string());
+                                    Ok(serde_json::to_string(&rep).unwrap_or_else(|_| "{}".into()))
+                                })
+                            } else if let Some(t) = at_time {
+                                crate::timeline::render_timeline_frame_at(
+                                    dsl_src, &b, t, size_override, scale, false, strict, false, Some(&vars), font_ctx,
+                                )
+                                .and_then(|(mut rep, pm, summary)| {
+                                    crate::render::save_pixmap_with_meta(&pm, &o, quality, Some(dsl_src))?;
+                                    rep.output = Some(o.display().to_string());
+                                    Ok(serde_json::to_string(&json!({ "report": rep, "timeline": summary })).unwrap_or_else(|_| "{}".into()))
+                                })
+                            } else {
+                                crate::timeline::render_timeline_to_file(
+                                    dsl_src,
+                                    &b,
+                                    &o,
+                                    &crate::timeline::ExportOptions {
+                                        fps_override,
+                                        size_override,
+                                        scale,
+                                        motion_blur,
+                                        range: None,
+                                        draft,
+                                        quality,
+                                    },
+                                    Some(&vars),
+                                )
+                                .map(|r| serde_json::to_string(&r).unwrap_or_else(|_| "{}".into()))
+                            }
+                        }
                         (Ok(b), Ok(o), Ok(d)) => execute_dsl(
                             dsl_src,
                             &b,
@@ -296,6 +340,7 @@ fn call_tool(params: &Value, font_ctx: &mut FontCtx, root: Option<&Path>) -> Val
                                 scale,
                                 quality,
                                 autofix,
+                                strip_darkroom: false,
                                 vars: Some(&vars),
                             },
                         )
@@ -343,6 +388,7 @@ fn call_tool(params: &Value, font_ctx: &mut FontCtx, root: Option<&Path>) -> Val
                             scale,
                             quality: 90,
                             autofix,
+                            strip_darkroom: false,
                             vars: Some(&vars),
                         },
                     )

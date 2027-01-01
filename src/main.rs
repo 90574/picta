@@ -1,3 +1,4 @@
+mod darkroom;
 mod dsl;
 mod font;
 mod icon;
@@ -8,6 +9,7 @@ mod probe;
 mod qr;
 mod render;
 mod studio;
+mod timeline;
 mod workflow;
 
 use std::collections::HashMap;
@@ -29,6 +31,7 @@ pub struct RunOptions<'a> {
     pub scale: f32,
     pub quality: u8,
     pub autofix: bool,
+    pub strip_darkroom: bool,
     pub vars: Option<&'a HashMap<String, String>>,
 }
 
@@ -43,6 +46,7 @@ impl Default for RunOptions<'_> {
             scale: 1.0,
             quality: 90,
             autofix: false,
+            strip_darkroom: false,
             vars: None,
         }
     }
@@ -84,6 +88,9 @@ pub fn execute_single_page_pixmap(
     }
     let scale = opts.scale.clamp(0.25, 4.0);
     doc.scale_by(scale);
+    if opts.strip_darkroom {
+        strip_darkroom_nodes(&mut doc.children);
+    }
 
     let mut all_fixes: Vec<String> = Vec::new();
     let max_passes = if opts.autofix { 3 } else { 1 };
@@ -131,6 +138,18 @@ pub fn execute_single_page_pixmap(
     }
 
     Ok((report, pixmap))
+}
+
+fn strip_darkroom_nodes(nodes: &mut Vec<dsl::Node>) {
+    nodes.retain(|n| !matches!(n.kind, dsl::NodeKind::Adjust));
+    for n in nodes.iter_mut() {
+        if matches!(n.kind, dsl::NodeKind::Img { .. } | dsl::NodeKind::Video { .. }) {
+            n.common
+                .filters
+                .retain(|f| !darkroom::is_studio_compare_strip_filter(f));
+        }
+        strip_darkroom_nodes(&mut n.children);
+    }
 }
 
 fn read_input(path: &str) -> Result<(String, PathBuf), String> {
@@ -480,6 +499,12 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
     let mut quality = 90u8;
     let mut autofix = false;
     let mut strict = false;
+    let mut at_time: Option<f32> = None;
+    let mut storyboard: Option<usize> = None;
+    let mut fps_override: Option<u32> = None;
+    let mut motion_blur = 1u32;
+    let mut range: Option<(f32, f32)> = None;
+    let mut draft = false;
     let mut open_studio = env::var("PICTA_OPEN")
         .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
@@ -525,6 +550,33 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
             }
             "--autofix" => autofix = true,
             "--strict" => strict = true,
+            "--draft" => draft = true,
+            "--at" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing time after --at")?;
+                at_time = Some(dsl::parse_time_sec(v, 1)?);
+            }
+            "--storyboard" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing frame count after --storyboard")?;
+                storyboard = Some(v.parse::<usize>().map_err(|_| format!("invalid --storyboard '{v}'"))?);
+            }
+            "--fps" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing number after --fps")?;
+                fps_override = Some(v.parse::<u32>().map_err(|_| format!("invalid --fps '{v}'"))?);
+            }
+            "--motion-blur" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing sample count after --motion-blur")?;
+                motion_blur = v.parse::<u32>().map_err(|_| format!("invalid --motion-blur '{v}'"))?;
+            }
+            "--range" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing t0..t1 after --range")?;
+                let (a, b) = v.split_once("..").ok_or("invalid --range (expected t0..t1)")?;
+                range = Some((dsl::parse_time_sec(a, 1)?, dsl::parse_time_sec(b, 1)?));
+            }
             "--open" => open_studio = true,
             "--no-open" => open_studio = false,
             s if s.starts_with('-') && s != "-" => return Err(format!("unknown flag '{s}'")),
@@ -541,6 +593,83 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
     let input_path = input.ok_or("missing input DSL file (or '-' for stdin)")?;
     let out_path = output.ok_or("missing required -o <output> path")?;
     let (src, base_dir) = read_input(input_path)?;
+
+    // Animation / multi-scene timeline document
+    if timeline::is_timeline_dsl(&src) {
+        let size_override = presets.first().map(|p| dsl::parse_size_or_preset(p)).transpose()?;
+        if let Some(n) = storyboard {
+            let (mut rep, sheet) = timeline::render_timeline_storyboard(
+                &src,
+                &base_dir,
+                n,
+                size_override,
+                strict,
+                Some(&vars),
+                font_ctx,
+            )?;
+            render::save_pixmap_with_quality(&sheet, &out_path, quality)?;
+            rep["output"] = serde_json::Value::String(out_path.display().to_string());
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+            return Ok(());
+        }
+        let ext = out_path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+        let is_still_ext = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp")
+            && !out_path.to_string_lossy().contains("%04d")
+            && !out_path.to_string_lossy().contains("{frame}");
+        if at_time.is_some() || is_still_ext {
+            let t = at_time.unwrap_or(0.0);
+            let (mut rep, pm, summary) = timeline::render_timeline_frame_at(
+                &src,
+                &base_dir,
+                t,
+                size_override,
+                scale,
+                false,
+                strict,
+                false,
+                Some(&vars),
+                font_ctx,
+            )?;
+            render::save_pixmap_with_meta(&pm, &out_path, quality, Some(&src))?;
+            rep.output = Some(out_path.display().to_string());
+            if open_studio && rep.status != "error" {
+                let spec_ref = PathBuf::from(input_path);
+                if let Ok(url) = studio::open_or_notify_studio(&spec_ref, Some(&out_path), Some(&src)) {
+                    rep.studio_url = Some(url);
+                }
+            }
+            let out_json = serde_json::json!({
+                "report": rep,
+                "timeline": summary,
+            });
+            println!("{}", serde_json::to_string_pretty(&out_json).unwrap());
+            return Ok(());
+        }
+        let mut res = timeline::render_timeline_to_file(
+            &src,
+            &base_dir,
+            &out_path,
+            &timeline::ExportOptions {
+                fps_override,
+                size_override,
+                scale,
+                motion_blur,
+                range,
+                draft,
+                quality,
+            },
+            Some(&vars),
+        )?;
+        if open_studio {
+            let spec_ref = PathBuf::from(input_path);
+            if let Ok(url) = studio::open_or_notify_studio(&spec_ref, Some(&out_path), Some(&src)) {
+                res["studio_url"] = serde_json::Value::String(url);
+            }
+        }
+        println!("{}", serde_json::to_string_pretty(&res).unwrap());
+        return Ok(());
+    }
+
     let pages = workflow::preprocess_pages(&src, &vars)?;
 
     // Multi-page carousel / deck document
@@ -562,6 +691,7 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
                 scale,
                 quality,
                 autofix,
+                strip_darkroom: false,
                 vars: Some(&vars),
             };
             let (rep, pm) = execute_single_page_pixmap(page_src, &base_dir, font_ctx, &opts)?;
@@ -609,6 +739,7 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
                 scale,
                 quality,
                 autofix,
+                strip_darkroom: false,
                 vars: Some(&vars),
             },
         )?;
@@ -648,6 +779,7 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
                 scale,
                 quality,
                 autofix,
+                strip_darkroom: false,
                 vars: Some(&vars),
             },
         )?;
@@ -706,11 +838,17 @@ fn run_inspect(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
     let mut scale = 1.0f32;
     let mut autofix = false;
     let mut strict = false;
+    let mut at_time = 0.0f32;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--strict" => strict = true,
             "--autofix" => autofix = true,
+            "--at" => {
+                i += 1;
+                let v = args.get(i).ok_or("missing time after --at")?;
+                at_time = dsl::parse_time_sec(v, 1)?;
+            }
             "--preset" => {
                 i += 1;
                 preset = Some(args.get(i).map(String::as_str).ok_or("missing preset after --preset")?);
@@ -739,6 +877,26 @@ fn run_inspect(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
     let (src, base_dir) = read_input(input_path)?;
     let size_override = preset.map(dsl::parse_size_or_preset).transpose()?;
 
+    if timeline::is_timeline_dsl(&src) {
+        let (report, _, summary) = timeline::render_timeline_frame_at(
+            &src,
+            &base_dir,
+            at_time,
+            size_override,
+            scale,
+            true,
+            strict,
+            false,
+            Some(&vars),
+            font_ctx,
+        )?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({ "report": report, "timeline": summary })).unwrap()
+        );
+        return Ok(());
+    }
+
     let report = execute_dsl(
         &src,
         &base_dir,
@@ -752,6 +910,7 @@ fn run_inspect(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
             scale,
             quality: 90,
             autofix,
+            strip_darkroom: false,
             vars: Some(&vars),
         },
     )?;
@@ -862,6 +1021,7 @@ fn run_batch(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
                 scale,
                 quality,
                 autofix,
+                strip_darkroom: false,
                 vars: Some(&row),
             },
         )?;
@@ -2081,5 +2241,312 @@ canvas 700x400 #0e1116
         let extracted = render::extract_png_dsl(&raw_png).expect("must extract embedded picta_dsl");
         assert_eq!(extracted, meta_dsl.trim_end());
         let _ = std::fs::remove_file(&meta_png);
+    }
+
+    #[test]
+    fn darkroom_v07_color_math_filters_lut_masks_perspective_and_probe() {
+        // 1) Exact sRGB <-> Linear <-> OkLab <-> OkLCh round-trip accuracy
+        for &(r, g, b) in &[(0.0f32, 0.0, 0.0), (1.0, 1.0, 1.0), (0.82, 0.41, 0.18), (0.15, 0.62, 0.78)] {
+            let lr = darkroom::srgb_to_linear(r);
+            let lg = darkroom::srgb_to_linear(g);
+            let lb = darkroom::srgb_to_linear(b);
+            assert!((darkroom::linear_to_srgb(lr) - r).abs() < 1e-4);
+            let (l, a, bk) = darkroom::linear_to_oklab(lr, lg, lb);
+            let (l2, c, h) = darkroom::oklab_to_oklch(l, a, bk);
+            let (l3, a2, b2) = darkroom::oklch_to_oklab(l2, c, h);
+            let (rr, gg, bb) = darkroom::oklab_to_linear(l3, a2, b2);
+            assert!((rr - lr).abs() < 1e-4 && (gg - lg).abs() < 1e-4 && (bb - lb).abs() < 1e-4);
+        }
+
+        // 2) Neutral identity test across all new darkroom & geometric filters
+        let tmp_dir = env::temp_dir();
+        let src_png = tmp_dir.join("picta_v07_src.png");
+        let ref_png = tmp_dir.join("picta_v07_ref.png");
+        let lut_path = tmp_dir.join("picta_v07_swap.cube");
+        let studio_png = tmp_dir.join("picta_v07_studio.png");
+
+        let mut img = image::RgbaImage::new(96, 64);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            // Left half dark shadow (45), right half bright sky (210)
+            let v = if x < 48 { 45 } else { 210 };
+            let r = (v + (y % 12) as u8).min(255);
+            *p = image::Rgba([r, v, (v as i32 - 15).clamp(0, 255) as u8, 255]);
+        }
+        img.save(&src_png).unwrap();
+
+        // Warm golden reference for color_match
+        let mut ref_img = image::RgbaImage::new(64, 64);
+        for (x, y, p) in ref_img.enumerate_pixels_mut() {
+            *p = image::Rgba([220u8.saturating_sub((x / 4) as u8), 165u8.saturating_sub((y / 6) as u8), 95, 255]);
+        }
+        ref_img.save(&ref_png).unwrap();
+
+        // Valid 2x2x2 3D .cube LUT that swaps R and B channels
+        let cube_src = "\
+TITLE \"SwapRB\"
+LUT_3D_SIZE 2
+0.0 0.0 0.0
+0.0 0.0 1.0
+0.0 1.0 0.0
+0.0 1.0 1.0
+1.0 0.0 0.0
+1.0 0.0 1.0
+1.0 1.0 0.0
+1.0 1.0 1.0
+";
+        std::fs::write(&lut_path, cube_src).unwrap();
+
+        // Solid studio background (#e6e6e6) with dark crimson centered subject for auto_cutout
+        let mut st_img = image::RgbaImage::new(80, 80);
+        for (x, y, p) in st_img.enumerate_pixels_mut() {
+            let inside = x >= 24 && x < 56 && y >= 24 && y < 56;
+            *p = if inside { image::Rgba([160, 35, 45, 255]) } else { image::Rgba([230, 230, 230, 255]) };
+        }
+        st_img.save(&studio_png).unwrap();
+
+        let mut fc = FontCtx::new();
+        let base_dsl = format!("canvas 96x64 #000000\n  img \"{}\" fit=fill\n", src_png.display());
+        let id_dsl = format!(
+            "canvas 96x64 #000000\n  img \"{}\" fit=fill | exposure(0) | highlights(0) | shadows(0) | whites(0) | blacks(0) | wb(0, 0) | hsl(red, 0, 0, 0) | curve(0:0, 1:1) | clarity(0) | dehaze(0) | lens(0) | perspective(0,0, 1,0, 1,1, 0,1)\n",
+            src_png.display()
+        );
+        let (_, pm_base) = execute_dsl_pixmap(&base_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        let (_, pm_id) = execute_dsl_pixmap(&id_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        for (a, b) in pm_base.pixels().iter().zip(pm_id.pixels().iter()) {
+            assert!((a.red() as i32 - b.red() as i32).abs() <= 1);
+            assert!((a.green() as i32 - b.green() as i32).abs() <= 1);
+            assert!((a.blue() as i32 - b.blue() as i32).abs() <= 1);
+        }
+
+        // 3) Directional checks: exposure, shadows, lut R<->B swap, local mask_linear, color_match, perspective, auto_cutout
+        let exp_dsl = format!("canvas 96x64 #000000\n  img \"{}\" fit=fill | exposure(1.0)\n", src_png.display());
+        let (_, pm_exp) = execute_dsl_pixmap(&exp_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        let idx_dark = 32 * 96 + 20;
+        assert!(pm_exp.pixels()[idx_dark].green() >= pm_base.pixels()[idx_dark].green() + 18);
+
+        let sh_dsl = format!("canvas 96x64 #000000\n  img \"{}\" fit=fill | shadows(0.7)\n", src_png.display());
+        let (_, pm_sh) = execute_dsl_pixmap(&sh_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        let idx_sky = 32 * 96 + 76;
+        assert!(pm_sh.pixels()[idx_dark].green() >= pm_base.pixels()[idx_dark].green() + 12);
+        assert!((pm_sh.pixels()[idx_sky].green() as i32 - pm_base.pixels()[idx_sky].green() as i32).abs() <= 8);
+
+        // 3D LUT R<->B swap check on solid red-ish pixel
+        let lut_dsl = format!(
+            "canvas 40x40 #dc3c28\n  adjust | lut(\"{}\", 1.0)\n",
+            lut_path.display()
+        );
+        let (_, pm_lut) = execute_dsl_pixmap(&lut_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        let p_mid = pm_lut.pixels()[20 * 40 + 20];
+        assert!(p_mid.blue() > 200 && p_mid.red() < 60, "expected R<->B swap, got {:?}", p_mid);
+
+        // Local mask_linear on adjust leaves bottom untouched while darkening top
+        let mask_dsl = "canvas 80x80 #909090\n  adjust | mask_linear(0.5, 0.0, 0.5, 0.5) | exposure(-1.5)\n";
+        let (_, pm_mask) = execute_dsl_pixmap(mask_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        let top_l = pm_mask.pixels()[4 * 80 + 40].red();
+        let bot_l = pm_mask.pixels()[72 * 80 + 40].red();
+        assert!(bot_l >= 140 && top_l + 30 < bot_l, "top={top_l}, bot={bot_l}");
+
+        // Studio compare strip_darkroom returns original ungraded pixels
+        let (_, pm_before) = execute_dsl_pixmap(
+            mask_dsl,
+            Path::new("."),
+            &mut fc,
+            RunOptions { strip_darkroom: true, ..RunOptions::default() },
+        )
+        .unwrap();
+        assert_eq!(pm_before.pixels()[4 * 80 + 40].red(), 0x90);
+
+        // Color match warms a neutral gray canvas toward golden reference
+        let cm_dsl = format!(
+            "canvas 64x64 #808080\n  adjust | color_match(\"{}\", 0.85)\n",
+            ref_png.display()
+        );
+        let (_, pm_cm) = execute_dsl_pixmap(&cm_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        let cp = pm_cm.pixels()[32 * 64 + 32];
+        assert!(cp.red() > cp.blue() + 20, "expected warm shift, got {:?}", cp);
+
+        // Perspective warp keeps center opaque and clips corner outside shrunken quad
+        let persp_dsl = "canvas 100x100 #00000000\n  rect @center w=100 h=100 bg=#ff3344 | perspective(0.2,0.1, 0.85,0.15, 0.9,0.9, 0.1,0.85)\n";
+        let (_, pm_persp) = execute_dsl_pixmap(persp_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        assert_eq!(pm_persp.pixels()[0].alpha(), 0);
+        assert!(pm_persp.pixels()[50 * 100 + 50].alpha() > 240);
+
+        // Auto cutout removes solid studio border and preserves subject center
+        let cut_dsl = format!("canvas 80x80 #00000000\n  img \"{}\" fit=fill | auto_cutout(0.22, 0.15)\n", studio_png.display());
+        let (_, pm_cut) = execute_dsl_pixmap(&cut_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        assert!(pm_cut.pixels()[2 * 80 + 2].alpha() < 20, "border should be transparent");
+        assert!(pm_cut.pixels()[40 * 80 + 40].alpha() > 235, "subject center should stay opaque");
+
+        // Denoise reduces synthetic chroma speckle while keeping step edge sharp
+        let mut noisy = image::RgbaImage::new(64, 64);
+        for (x, y, p) in noisy.enumerate_pixels_mut() {
+            let base = if x < 32 { 60i32 } else { 190i32 };
+            let sign = if (x + y) % 2 == 0 { 32 } else { -32 };
+            *p = image::Rgba([(base + sign).clamp(0, 255) as u8, base as u8, (base - sign).clamp(0, 255) as u8, 255]);
+        }
+        let noisy_png = tmp_dir.join("picta_v07_noisy.png");
+        noisy.save(&noisy_png).unwrap();
+        let dn_dsl = format!("canvas 64x64 #000\n  img \"{}\" fit=fill | denoise(0.85, 0.2)\n", noisy_png.display());
+        let (_, pm_dn) = execute_dsl_pixmap(&dn_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        let p_left = pm_dn.pixels()[32 * 64 + 16];
+        let p_right = pm_dn.pixels()[32 * 64 + 48];
+        assert!((p_left.red() as i32 - p_left.blue() as i32).abs() < 20, "chroma noise should collapse");
+        assert!(p_right.green() > p_left.green() + 90, "step edge should stay crisp");
+
+        // Dehaze + probe tone diagnosis + histogram
+        let mut hazy = image::RgbaImage::new(64, 64);
+        for (x, _y, p) in hazy.enumerate_pixels_mut() {
+            let v = (75 + (x as u32 * 50 / 64)) as u8;
+            *p = image::Rgba([v, v, (v + 16).min(255), 255]);
+        }
+        let hazy_png = tmp_dir.join("picta_v07_hazy.png");
+        hazy.save(&hazy_png).unwrap();
+        let probe_rep = probe::probe_image(&hazy_png).unwrap();
+        assert!(probe_rep.tone.haze_score > 0.2, "expected haze detected: {:?}", probe_rep.tone);
+        assert!(!probe_rep.tone.suggested_adjust.is_empty());
+
+        let hist = darkroom::compute_histogram(&pm_exp);
+        assert_eq!(hist.l.len(), 64);
+        assert!(hist.l.iter().copied().max().unwrap_or(0) > 0);
+
+        // Full end-to-end look + split_tone + hsl + auto_tone + mask_skin + mask_radial render
+        let full_dsl = format!(
+            r#"
+canvas 120x80 #0f1115
+  img "{}" fit=cover | auto_tone(0.6) | wb(0.1, 0.02) | hsl(orange, 4, 0.1, 0.05) | split_tone(#1e3a5f, #f5d0a9, 0.0, 0.3) | clarity(0.2) | dehaze(0.2) | look(chrome, 0.7) | dim(0.55)
+  adjust | mask_radial(0.5, 0.5, 0.45, 0.45, 0.4, invert) | exposure(-0.35)
+  adjust | mask_skin() | denoise(0.3, 0.25)
+  text "DARKROOM" @center size=16 color=#f8fafc
+"#,
+            src_png.display()
+        );
+        let rep = execute_dsl(&full_dsl, Path::new("."), &mut fc, RunOptions { strict: true, ..RunOptions::default() }).unwrap();
+        assert_eq!(rep.status, "ok", "diags: {:?}", rep.diagnostics);
+
+        for p in [src_png, ref_png, lut_path, studio_png, noisy_png, hazy_png] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn timeline_v08_easing_transitions_typewriter_storyboard_asset_guard_and_ffmpeg_mp4() {
+        use timeline::{Ease, TransitionKind};
+
+        // 1) Easing & spring boundary + overshoot checks
+        for ease in [Ease::Linear, Ease::EaseIn, Ease::EaseOut, Ease::EaseInOut, Ease::ExpoOut, Ease::BackOut, Ease::Spring] {
+            assert!((ease.eval(0.0) - 0.0).abs() < 1e-4, "{ease:?} at 0");
+            assert!((ease.eval(1.0) - 1.0).abs() < 1e-4, "{ease:?} at 1");
+        }
+        assert!(Ease::Spring.eval(0.45) > 0.95);
+        assert!(Ease::BackOut.eval(0.6) > 1.0);
+
+        // 2) Timeline parsing, scene transition overlap timing, CJK typewriter & storyboard
+        let tl_dsl = r#"
+timeline 480x270 fps=15 #0d1016
+  scene "Intro" 1.2s camera=zoom(1.0->1.08)
+    rect @center w=420 h=180 bg=#1e293b r=16 in=0s..1.2s anim=zoom(0.3s, spring, 0.9)
+    text "纯Rust引擎" @center size=36 bold color=#f8fafc in=0.1s..1.2s anim=typewriter(0.5s)
+  scene "Reveal" 1.2s transition=push-left(0.3s)
+    rect @center w=400 h=160 bg=#0f172a r=16
+    text "MOTION READY" @center size=32 bold color=#38bdf8 in=0.1s..1.2s anim=reveal-left(0.4s, expo-out) tx=(0->24 @ 0.2s..0.9s, ease-out)
+  adjust | vibrance(0.1)
+"#;
+        assert!(timeline::is_timeline_dsl(tl_dsl));
+        let doc = timeline::parse_timeline(tl_dsl, &HashMap::new()).expect("parse timeline ok");
+        assert_eq!(doc.scenes.len(), 2);
+        assert!((doc.duration - 2.1).abs() < 0.02, "expected overlap 1.2+1.2-0.3=2.1, got {}", doc.duration);
+
+        let mut fc = FontCtx::new();
+        // Mid-typewriter CJK check (must not panic on UTF-8 char boundaries!)
+        let (rep_mid, pm_mid, sum) =
+            timeline::render_timeline_frame_at(tl_dsl, Path::new("."), 0.35, None, 1.0, true, false, false, None, &mut fc)
+                .expect("frame render ok");
+        assert_eq!(rep_mid.status, "ok");
+        assert_eq!(pm_mid.width(), 480);
+        assert_eq!(sum.scenes.len(), 2);
+
+        // Storyboard 4-tile contact sheet
+        let (sb_rep, sb_pm) =
+            timeline::render_timeline_storyboard(tl_dsl, Path::new("."), 4, None, false, None, &mut fc)
+                .expect("storyboard ok");
+        assert_eq!(sb_rep["frames"].as_array().unwrap().len(), 4);
+        assert!(sb_pm.width() > 480);
+
+        // Transition blend check
+        let mut a = Pixmap::new(64, 64).unwrap();
+        a.fill(tiny_skia::Color::from_rgba8(220, 40, 40, 255));
+        let mut b = Pixmap::new(64, 64).unwrap();
+        b.fill(tiny_skia::Color::from_rgba8(40, 80, 220, 255));
+        let mid_fade = timeline::blend_transition(&a, &b, TransitionKind::Fade, 0.5).unwrap();
+        let p = mid_fade.pixels()[32 * 64 + 32];
+        assert!(p.red() > 80 && p.blue() > 80, "expected blended color, got {:?}", p);
+        let mid_wipe = timeline::blend_transition(&a, &b, TransitionKind::WipeLeft, 0.5).unwrap();
+        assert!(mid_wipe.pixels()[32 * 64 + 8].blue() > 180);
+        assert!(mid_wipe.pixels()[32 * 64 + 56].red() > 180);
+
+        // 3) Studio /api/asset path-traversal sandbox check
+        let root_tmp = env::temp_dir();
+        assert!(studio::resolve_safe_asset(&root_tmp, "../../../etc/hosts").is_err());
+
+        // 4) Real end-to-end ffmpeg video clip + audio track -> MP4 export (runs when ffmpeg is on PATH)
+        let has_ffmpeg = std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if has_ffmpeg {
+            let clip_mp4 = root_tmp.join("picta_v08_test_clip.mp4");
+            let bgm_wav = root_tmp.join("picta_v08_test_bgm.wav");
+            let out_mp4 = root_tmp.join("picta_v08_test_out.mp4");
+
+            let mk_v = std::process::Command::new("ffmpeg")
+                .args(["-y", "-v", "error", "-f", "lavfi", "-i", "color=c=#22c55e:s=160x90:d=1.0:r=15", "-pix_fmt", "yuv420p"])
+                .arg(&clip_mp4)
+                .status()
+                .unwrap();
+            let mk_a = std::process::Command::new("ffmpeg")
+                .args(["-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1.2"])
+                .arg(&bgm_wav)
+                .status()
+                .unwrap();
+            assert!(mk_v.success() && mk_a.success());
+
+            let media_dsl = format!(
+                r#"
+timeline 320x180 fps=15 #0b0d12
+  audio "{bgm}" at=0s vol=0.4 fade-in=0.1s fade-out=0.2s
+  scene "Clip" 0.8s
+    video "{clip}" fit=cover trim=0s..0.8s | contrast(1.1)
+    text "VIDEO+AUDIO" @center size=24 bold color=#ffffff in=0.1s..0.8s anim=fade(0.2s)
+  scene "End" 0.6s transition=fade(0.2s)
+    text "DONE" @center size=32 bold color=#38bdf8
+"#,
+                bgm = bgm_wav.display(),
+                clip = clip_mp4.display(),
+            );
+            let exp = timeline::render_timeline_to_file(
+                &media_dsl,
+                Path::new("."),
+                &out_mp4,
+                &timeline::ExportOptions { draft: true, ..timeline::ExportOptions::default() },
+                None,
+            )
+            .expect("ffmpeg mp4 export ok");
+            assert_eq!(exp["status"], "ok");
+            assert!(std::fs::metadata(&out_mp4).unwrap().len() > 2000);
+
+            // Verify output MP4 contains both a valid video stream and an audio stream
+            let probe_streams = std::process::Command::new("ffprobe")
+                .args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"])
+                .arg(&out_mp4)
+                .output()
+                .unwrap();
+            let st_txt = String::from_utf8_lossy(&probe_streams.stdout);
+            assert!(st_txt.contains("video") && st_txt.contains("audio"), "streams: {st_txt}");
+
+            for p in [clip_mp4, bgm_wav, out_mp4] {
+                let _ = std::fs::remove_file(p);
+            }
+        }
     }
 }

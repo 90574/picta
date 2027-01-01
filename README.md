@@ -1,6 +1,6 @@
 # Picta
 
-A **3.8 MB, zero-dependency, pure-Rust 2D typography & image composition engine** with a deterministic **Visual & Aesthetic Oracle** — built for AI coding agents.
+A **~4.3 MB, zero-dependency, pure-Rust 2D typography, pro darkroom & motion timeline engine** with a deterministic **Visual & Aesthetic Oracle** — built for AI coding agents.
 
 Image generators excel at lighting and texture, but break Chinese/Latin typography and require re-rolling on every text edit. Picta is the deterministic **typography & finishing layer**: pass a real photograph or clean backdrop, compile a compact indent+pipe DSL into PNG/JPG/WebP in milliseconds, and get a `<200`-token diagnostic JSON so agents self-correct without guessing pixel coordinates.
 
@@ -16,6 +16,10 @@ Image generators excel at lighting and texture, but break Chinese/Latin typograp
 | **Headless Chromium** | ~300 MB+ browser runtime | Full CSS (heavy cold start) | Requires vision-model screenshots |
 | **Raw SVG** | Lightweight | No auto-wrap / no Flexbox (blind `x,y` guessing) | Clipping & overlap unseen |
 | **Picta** | **~3.8 MB single binary** | **`taffy` Flexbox + print & kinetic typography (`serif`, `vertical`, `pangu`, `skew`, `color=grad(...)`, `outline`) + 3-layer cutout compositing (`chroma_key`, `mask_img`, `rim_light`, `radial`, `glow`) + `qr` / `seal`** | **Deterministic pixel, WCAG & aesthetic JSON oracle + `--autofix`** |
+
+![Picta v0.8 Motion Timeline Promo Storyboard](examples/v08_picta_promo_storyboard.png)
+
+![Picta v0.7 Pro Darkroom & Perspective Mockup](examples/v07_pro_darkroom.png)
 
 ![Picta v0.5 F1 Night Race Champion Poster](examples/v05_f1_champion.png)
 
@@ -51,6 +55,10 @@ cargo build --release --no-default-features
 
 ### Quick CLI Check
 ```bash
+# Render a multi-scene promo video (with video clips, transitions & multi-track audio) to MP4 — or audit all scenes in 1 storyboard PNG!
+picta render examples/v08_picta_promo.picta --storyboard 4 -o storyboard.png --strict
+picta render examples/v08_picta_promo.picta -o promo.mp4 --fps 30 --open
+
 # Render and auto-open (or live-refresh) Picta Studio in your browser — zero terminal tweaking needed!
 picta render examples/v05_f1_champion.picta -o out.png --strict --open
 
@@ -147,13 +155,19 @@ canvas poster #d8dce0
 ![Picta AI Slop vs Print Typography](examples/v02_human_vs_ai.png)
 
 - **11 Primitives**: `canvas`, `col`, `row`, `rect`, `img`, `text`, **`icon`** (30 built-in 24×24 icons + custom SVG `path="M..."`), **`sparkline`**, **`bar`**, pure-Rust scannable **`qr`**, traditional vermilion **`seal`**, and global non-destructive **`adjust`** layers
-- **Zero-External-App & Zero-Terminal Fine-Tuning**: **`picta render --open`** (or MCP `open: true` / `PICTA_OPEN=1`) non-blockingly opens or live-refreshes a single-instance **`picta studio`** tab (`127.0.0.1:7331`, synced `.picta` + output image saves, 30-min idle auto-exit), every exported PNG embeds its **`picta_dsl` `iTXt` metadata** for ComfyUI-style drag-and-drop layer recovery, plus **`picta tweak`** (surgical node-ID CLI/MCP patching) and **`picta watch`** (hot-reload on save)
+- **Multi-Scene Motion Timeline, Video Clips & Audio (`timeline`)**: declarative `scene ["Name"] <dur> [transition=fade|push-*|wipe-*|zoom-*] [camera=zoom|pan]`, `video "clip.mp4" trim=.. speed=..`, `audio "bgm.mp3" at=.. fade-in=.. fade-out=..`, `in=t0..t1`, `anim=rise|fade|slide-*|zoom|reveal-*|typewriter` (analytic `spring`, `expo-out`, `back-out`), generic property/filter animation `prop=(a->b @ t0..t1, ease)`, `std::thread::scope` multi-core rendering piped straight to `ffmpeg` (`.mp4`/`.webm`/`.gif`) + optional `--motion-blur` + `--storyboard N` AI QA + Web Studio **Multi-Track Timeline Editor** (draggable scene/layer/audio bars, `⌘Z` undo/redo, draft MP4 `<video>` preview with synced audio)
+- **Zero-External-App & Zero-Terminal Fine-Tuning**: **`picta render --open`** (or MCP `open: true` / `PICTA_OPEN=1`) non-blockingly opens or live-refreshes a single-instance **`picta studio`** tab (`127.0.0.1:7331`, synced `.picta` + output image saves, **Darkroom tab with live RGB/Luma histogram, film looks, sliders & draggable Before/After split comparator**, 30-min idle auto-exit), every exported PNG embeds its **`picta_dsl` `iTXt` metadata** for ComfyUI-style drag-and-drop layer recovery, plus **`picta tweak`** and **`picta watch`**
 - **10 Canvas Presets & Production Export**: `og`, `xhs`, `bili`, `square`, `story`, `poster`, `portrait`, `wechat`, `banner`, `a4` — plus one-command `--presets`, Retina `--scale 2`, JPEG `--quality`, PNG/JPG/WebP auto-encoding, multi-page `---` decks + `--contact-sheet`, `{{var}}` templates, `picta batch` (CSV/JSONL), `picta explore` (2×2 4-direction sheet), and `--autofix`
 - **Smart Composition**: `taffy` Flexbox + 10 explicit anchors + 5 smart auto-avoidance anchors (`@auto`, `@auto-top/bottom/left/right`) + saliency-aware `img focus=auto` cover cropping
 - **Image-Harmonized Palette**: `palette(dominant|accent|dark|light[, alpha])` pulls cohesive surface & accent tokens directly from the photograph into any color slot
 - **Print, Kinetic & Display Typography**: automatic **Pangu CJK-Latin micro-spacing** (opt-out `raw`), `vertical` right-to-left CJK columns, `serif`, multi-level `weight`, `tracking`, `balance`, metallic/gradient text `color=grad(...)`, photo-filled clipping mask `fill_img(...)`, sibling `clip-prev`, hollow/stroked `outline` / `stroke`, 11 blend modes (`multiply`, `screen`, `overlay`, `soft-light`, `difference`, `color-dodge`, etc.), `rotate`, `skew`, `scale-x`, `decorative` edge-bleeding depth layers, inline `**accent**` & `==highlight==`, `color=auto`, `fit`, and `| scrim(auto)`
-- **Headless PS Compositor & Darkroom Filters (29 filters)**: linear `grad(...)` & spotlight `radial(...)` backgrounds + `blur`, `dim`, `tint`, `opacity`, `round`, `grayscale`, `fade`, `glass`, `shadow`, `grain`, `duotone`, `vignette`, `contrast`, `saturate`, `warmth`, `vibrance`, `levels`, `sharpen`, `fill_img`, `mask(circle|arch|pill)`, `mask_img("depth.png")`, `chroma_key(#00ff00)`, `rim_light(#color, dir)`, `motion_blur(angle, dist)`, `chromatic(dx, dy)`, `halftone(cell, angle)`, `gradient_map(#a,#b,#c)`, `glow(radius, #color)`, `frame(mac|browser|phone)`, `scrim`
-- **Reference Scaffold (`probe --scaffold`)**: deterministically infers palette, background style, and layout archetype (`auto`, `vertical`, `cinema`) into an editable Picta DSL skeleton
+- **Pro Darkroom, Compositor & Mockup Filters (50+ filters, Fused Linear-f32 Pipeline)**:
+  - **Lightroom-class Tone & Color**: `exposure(ev)`, halo-free Guided-Filter `highlights` / `shadows`, `whites` / `blacks`, OkLab `wb(temp, tint)`, monotone cubic `curve(...)`, 8-band OkLCh `hsl(band, dh, ds, dl)`, `split_tone(#sh, #hi, bal, str)`, standard `.cube` 1D/3D **`lut("film.cube")`** (tetrahedral interpolation), and 5 zero-asset **`look(portra|chrome|cinestill|noir|clean)`** presets
+  - **DxO-class Clarity & Optical**: Dark-Channel + Guided-Filter `dehaze`, local microcontrast `clarity`, YCbCr chroma-first `denoise`, parametric Brown-Conrady `lens(k1, ca)`
+  - **Pixelmator-class Matching, Cutout & Mockups**: OkLab Reinhard **`color_match("ref.jpg")`**, deterministic **`auto_tone`**, studio **`auto_cutout`**, and projective homography **`perspective(x0,y0, x1,y1, x2,y2, x3,y3)`**
+  - **Parametric Local Masks** (on `adjust` for non-destructive local retouching, or on nodes for alpha masking): `mask_radial`, `mask_linear`, `mask_luma`, `mask_skin`, `mask_img`
+  - **Classic Compositor**: `grad(...)`, `radial(...)`, `blur`, `dim`, `tint`, `opacity`, `round`, `grayscale`, `fade`, `glass`, `shadow`, `grain`, `duotone`, `vignette`, `contrast`, `saturate`, `warmth`, `vibrance`, `levels`, `sharpen`, `fill_img`, `mask`, `chroma_key`, `rim_light`, `motion_blur`, `chromatic`, `halftone`, `gradient_map`, `glow`, `frame`, `scrim`
+- **Reference Scaffold & Tone Diagnosis (`probe --scaffold`)**: deterministically infers palette, quiet zones, photographic `tone` issues (`underexposed`, `hazy`, `cool_cast`, `flat_contrast`) + `suggested_adjust`, and editable Picta DSL skeletons (`auto`, `vertical`, `cinema`)
 
 ---
 

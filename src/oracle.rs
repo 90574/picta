@@ -520,6 +520,7 @@ fn check_anti_slop(
                     n.node.kind,
                     NodeKind::Text { .. }
                         | NodeKind::Img { .. }
+                        | NodeKind::Video { .. }
                         | NodeKind::Icon { .. }
                         | NodeKind::Sparkline { .. }
                         | NodeKind::Bar { .. }

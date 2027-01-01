@@ -2,6 +2,9 @@
 *.png
 *.jpg
 *.webp
+*.mp4
+*.webm
+*.gif
 !examples/*.png
 !examples/assets/*.jpg
 .DS_Store

@@ -86,6 +86,17 @@ Chainable left-to-right on `img`, `rect`, `col`, or `row`:
 - `glow([radius[, #hex]])` — silhouette-accurate outer glow (Screen blended behind text or cutouts)
 - `frame(mac|browser|phone[, #bg])` — restrained device/window framing for screenshots
 - `scrim(auto|0..1)` — (on `text`) paints minimum dark/light rounded scrim behind text when WCAG contrast is too low
+- **Pro Darkroom (fused Linear-f32 & OkLab)**: `exposure(ev)`, `highlights(-1..1)`, `shadows(-1..1)`, `whites(-1..1)`, `blacks(-1..1)`, `wb(temp[, tint])`, `curve([rgb|r|g|b,] x0:y0, ...)`, `hsl(red|orange|yellow|green|aqua|blue|purple|magenta, dh[, ds[, dl]])`, `split_tone(#sh, #hi[, bal[, str]])`, `clarity(-1..1)`, `dehaze(-1..1)`, `denoise(str[, luma])`, `lut("file.cube"[, str])`, `look(portra|chrome|cinestill|noir|clean[, str])`, `color_match("ref.jpg"[, str])`, `auto_tone([str])`, `lens(k1[, ca])`, `auto_cutout([tol[, feather]])`, `perspective(x0,y0, x1,y1, x2,y2, x3,y3)`
+- **Parametric Local Masks** (on `adjust` for non-destructive local grading, multiple masks intersect; on nodes for alpha masking): `mask_radial(cx,cy,rx,ry[,feather[,invert]])`, `mask_linear(x0,y0,x1,y1)`, `mask_luma(lo,hi[,feather])`, `mask_skin([feather])`
+
+## Motion Timeline (`timeline` — Video, Transitions & Audio)
+
+Replace root `canvas` with `timeline <WxH|preset> fps=30 [#bg]` to author multi-scene promo videos (rendered multi-core to `.mp4`/`.webm`/`.gif` via `ffmpeg`, or audited in 1 turn via `--storyboard N --strict`):
+- `scene ["Name"] <dur> [transition=fade|push-left|push-right|push-up|push-down|wipe-*|zoom-in|zoom-out(0.35s)] [camera=zoom(1.0->1.08)|pan(x0,y0->x1,y1)] [bg=...]`
+- `video "clip.mp4" [trim=t0..t1] [speed=1.0] [loop] [vol=0..2]` — supports all `img` layout, `frame(...)`, `perspective(...)` & darkroom filters
+- `audio "bgm.mp3" [at=0s] [trim=t0..t1] [vol=0.6] [fade-in=0.4s] [fade-out=1.2s] [loop]` (at `timeline` root or scene-relative inside `scene`)
+- Per-layer motion: `in=t0..t1`, `tx=`, `ty=`, `scale=`, `alpha=`, `reveal=left|right|top|bottom|center:0..1`, `anim=rise|fade|slide-*|zoom|reveal-*|typewriter(dur, ease|spring)`, `exit=...`, and inline `prop=(a->b @ t0..t1, ease|spring)` on any numeric property or filter arg.
+- Root `adjust | ...` applies a unified color grade across the whole timeline.
 
 ## Visual & Aesthetic Oracle Rules
 

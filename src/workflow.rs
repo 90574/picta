@@ -659,6 +659,66 @@ pub fn apply_tweaks(src: &str, ops: &[TweakOp]) -> Result<(String, Vec<String>),
     Ok((out, changes))
 }
 
+/// Patch a specific 1-based DSL line directly (used by Studio for `timeline` scenes where `dsl::parse` is scene-scoped).
+pub fn patch_dsl_line_at(src: &str, line_no: usize, prop: &str, value: &str) -> Result<String, String> {
+    let mut lines: Vec<String> = src.lines().map(str::to_string).collect();
+    let had_nl = src.ends_with('\n');
+    let idx = line_no.saturating_sub(1);
+    if idx >= lines.len() {
+        return Err(format!("line {line_no} out of range"));
+    }
+    lines[idx] = patch_dsl_line(&lines[idx], prop, value)?;
+    let mut out = lines.join("\n");
+    if had_nl {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+pub fn nudge_dsl_line_at(src: &str, line_no: usize, dx: f32, dy: f32) -> Result<String, String> {
+    let mut lines: Vec<String> = src.lines().map(str::to_string).collect();
+    let had_nl = src.ends_with('\n');
+    let idx = line_no.saturating_sub(1);
+    if idx >= lines.len() {
+        return Err(format!("line {line_no} out of range"));
+    }
+    let line = &lines[idx];
+    let mut m = crate::dsl::Edges::default();
+    let mut anchor: Option<crate::dsl::Anchor> = None;
+    for tok in line.split_whitespace() {
+        if let Some(a) = tok.strip_prefix('@') {
+            anchor = crate::dsl::Anchor::parse(a).ok();
+        } else if let Some(v) = tok.strip_prefix("margin=") {
+            if let Ok(e) = crate::dsl::Edges::parse(v) {
+                m = e;
+            }
+        }
+    }
+    match anchor {
+        Some(crate::dsl::Anchor::TopRight | crate::dsl::Anchor::Right | crate::dsl::Anchor::BottomRight) => {
+            m.right = (m.right - dx).round();
+        }
+        _ => {
+            m.left = (m.left + dx).round();
+        }
+    }
+    match anchor {
+        Some(crate::dsl::Anchor::BottomLeft | crate::dsl::Anchor::BottomCenter | crate::dsl::Anchor::BottomRight) => {
+            m.bottom = (m.bottom - dy).round();
+        }
+        _ => {
+            m.top = (m.top + dy).round();
+        }
+    }
+    let val = format!("{},{},{},{}", fmt_num(m.top), fmt_num(m.right), fmt_num(m.bottom), fmt_num(m.left));
+    lines[idx] = patch_dsl_line(line, "margin", &val)?;
+    let mut out = lines.join("\n");
+    if had_nl {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
 fn fmt_num(v: f32) -> String {
     if (v - v.round()).abs() < 0.01 {
         format!("{}", v.round() as i32)

@@ -4,6 +4,7 @@ use std::path::Path;
 use image::{imageops::FilterType, RgbaImage};
 use serde::Serialize;
 
+use crate::darkroom::{self, ToneReport};
 use crate::dsl::Focus;
 use crate::layout::resolve_path;
 use crate::render::relative_luminance;
@@ -32,6 +33,7 @@ pub struct ProbeReport {
     pub quiet_anchors: Vec<String>,
     pub busy_anchors: Vec<String>,
     pub zones: HashMap<&'static str, ZoneInfo>,
+    pub tone: ToneReport,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archetype: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -55,7 +57,11 @@ pub fn probe_image_with_scaffold(path: &Path, scaffold_style: Option<&str>) -> R
     let mut rep = analyze_rgba(&img);
     if let Some(style) = scaffold_style {
         let img_ref = path.display().to_string();
-        let (arch, dsl) = build_scaffold_styled(&img, &rep, &img_ref, style)?;
+        let (arch, mut dsl) = build_scaffold_styled(&img, &rep, &img_ref, style)?;
+        if !rep.tone.suggested_adjust.is_empty() {
+            dsl.push_str("\n  # Suggested darkroom grade (uncomment or tweak):\n  # ");
+            dsl.push_str(&rep.tone.suggested_adjust);
+        }
         rep.archetype = Some(arch);
         rep.scaffold = Some(dsl);
     }
@@ -83,6 +89,7 @@ pub fn analyze_rgba(img: &RgbaImage) -> ProbeReport {
 
     let palette = extract_palette(&thumb);
     let (zones, best_text_anchor, quiet_anchors, busy_anchors) = analyze_zones(&thumb);
+    let tone = darkroom::analyze_tone_rgba(&thumb);
 
     ProbeReport {
         size: [w, h],
@@ -92,6 +99,7 @@ pub fn analyze_rgba(img: &RgbaImage) -> ProbeReport {
         quiet_anchors,
         busy_anchors,
         zones,
+        tone,
         archetype: None,
         scaffold: None,
     }

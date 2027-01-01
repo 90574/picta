@@ -1,5 +1,7 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use cosmic_text::Color as CtColor;
 use image::{imageops::FilterType, DynamicImage, ImageBuffer, Rgba, RgbaImage};
@@ -9,9 +11,10 @@ use tiny_skia::{
     PremultipliedColorU8, RadialGradient, SpreadMode, Stroke, Transform,
 };
 
+use crate::darkroom::{self, LinearImage};
 use crate::dsl::{
     Align, Background, BlendKind, BoxProps, Color, Direction, Document, Filter, Fit, Focus,
-    FontWeight, FrameKind, MaskShape, NodeKind, SealStyle, TextColor,
+    FontWeight, FrameKind, MaskShape, NodeKind, RevealDir, SealStyle, TextColor,
 };
 use crate::font::{compute_glyph_offsets, FontCtx, TextStyle};
 use crate::layout::{resolve_path, RectF, ResolvedNode};
@@ -30,6 +33,37 @@ pub struct TextSample {
 pub struct RenderOutput {
     pub pixmap: Pixmap,
     pub text_samples: Vec<TextSample>,
+}
+
+/// Process-wide mtime-validated decoded RGBA image cache (eliminates repeat JPEG/PNG disk decodes in Studio/watch/batch).
+/// ponytail: capped at 16 entries with full clear on overflow; replace with LRU if >16 distinct large images per session matter.
+pub fn load_rgba_cached(path: &Path) -> Result<Arc<RgbaImage>, String> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, u128), Arc<RgbaImage>>>> = OnceLock::new();
+    let mtime = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = (path.to_path_buf(), mtime);
+    let lock = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = lock.lock() {
+        if let Some(hit) = map.get(&key) {
+            return Ok(Arc::clone(hit));
+        }
+    }
+    let img = Arc::new(
+        image::open(path)
+            .map_err(|e| format!("failed to open image '{}': {e}", path.display()))?
+            .to_rgba8(),
+    );
+    if let Ok(mut map) = lock.lock() {
+        if map.len() >= 16 {
+            map.clear();
+        }
+        map.insert(key, Arc::clone(&img));
+    }
+    Ok(img)
 }
 
 pub fn render(
@@ -121,18 +155,26 @@ fn paint_node(
     base_dir: &Path,
     text_samples: &mut Vec<TextSample>,
 ) -> Result<(), String> {
-    // Non-destructive adjustment layer: applies its filter pipe directly onto the composited canvas.
+    // Non-destructive adjustment layer: applies its filter pipe onto the composited canvas,
+    // optionally scoped by one or more parametric/image local masks (intersected via product).
     if matches!(rnode.node.kind, NodeKind::Adjust) {
-        for f in &rnode.node.common.filters {
-            apply_filter(target, f, base_dir)?;
-        }
+        apply_adjust_filters(target, &rnode.node.common.filters, base_dir)?;
         return Ok(());
     }
 
+    let alpha = rnode.node.common.alpha.clamp(0.0, 1.0);
+    if alpha <= 0.001 {
+        return Ok(());
+    }
     let rect = rnode.rect;
     if rect.w < 0.5 || rect.h < 0.5 {
         return Ok(());
     }
+    let tx = rnode.node.common.tx;
+    let ty = rnode.node.common.ty;
+    let uni_scale = rnode.node.common.scale.clamp(0.01, 10.0);
+    let reveal = rnode.node.common.reveal;
+    let shifted_rect = RectF { x: rect.x + tx, y: rect.y + ty, w: rect.w, h: rect.h };
 
     let box_radius = match &rnode.node.kind {
         NodeKind::Col(bp) | NodeKind::Row(bp) | NodeKind::Rect(bp) => bp.radius,
@@ -154,10 +196,12 @@ fn paint_node(
     for f in &rnode.node.common.filters {
         match *f {
             Filter::Shadow { dx, dy, blur, color } => {
-                paint_shadow(target, rect, round_radius, dx, dy, blur, color)?;
+                let mut sc = color;
+                sc.a = (sc.a as f32 * alpha).round().clamp(0.0, 255.0) as u8;
+                paint_shadow(target, shifted_rect, round_radius, dx, dy, blur, sc)?;
             }
             Filter::Glass(radius) => {
-                paint_glass(target, rect, round_radius, radius)?;
+                paint_glass(target, shifted_rect, round_radius, radius)?;
             }
             _ => {}
         }
@@ -183,9 +227,15 @@ fn paint_node(
     let rotate_deg = rnode.node.common.rotate;
     let skew_deg = rnode.node.common.skew;
     let scale_x = rnode.node.common.scale_x;
-    let has_transform = rotate_deg.abs() > 0.01 || skew_deg.abs() > 0.01 || (scale_x - 1.0).abs() > 0.005;
-    let has_blend = rnode.node.common.blend != BlendKind::Normal;
-    let needs_offscreen = has_post_filters || has_glow || box_clip.is_some() || has_blend || has_transform;
+    let has_transform = rotate_deg.abs() > 0.01
+        || skew_deg.abs() > 0.01
+        || (scale_x - 1.0).abs() > 0.005
+        || (uni_scale - 1.0).abs() > 0.005
+        || tx.abs() > 0.01
+        || ty.abs() > 0.01;
+    let has_blend = rnode.node.common.blend != BlendKind::Normal || alpha < 0.999;
+    let needs_offscreen =
+        has_post_filters || has_glow || box_clip.is_some() || has_blend || has_transform || reveal.is_some();
     if needs_offscreen {
         let lw = rect.w.ceil().max(1.0) as u32;
         let lh = rect.h.ceil().max(1.0) as u32;
@@ -195,18 +245,21 @@ fn paint_node(
         if let Some(radius) = box_clip {
             apply_filter(&mut local, &Filter::Round(radius), base_dir)?;
         }
-        for f in &rnode.node.common.filters {
-            apply_filter(&mut local, f, base_dir)?;
+        apply_filter_pipe(&mut local, &rnode.node.common.filters, base_dir)?;
+        if let Some((rdir, prog)) = reveal {
+            apply_reveal_clip(&mut local, rdir, prog);
         }
 
-        // Combined center-pivot transform: scale_x -> skew -> rotate -> translate.
+        // Combined center-pivot transform: scale -> skew -> rotate -> translate(tx, ty).
         let cx = rect.x + rect.w * 0.5;
         let cy = rect.y + rect.h * 0.5;
         let mut tf = Transform::from_translate(rect.x, rect.y);
-        if (scale_x - 1.0).abs() > 0.005 {
+        let sx = scale_x * uni_scale;
+        let sy = uni_scale;
+        if (sx - 1.0).abs() > 0.005 || (sy - 1.0).abs() > 0.005 {
             tf = tf
                 .post_translate(-cx, -cy)
-                .post_scale(scale_x, 1.0)
+                .post_scale(sx, sy)
                 .post_translate(cx, cy);
         }
         if skew_deg.abs() > 0.01 {
@@ -219,6 +272,9 @@ fn paint_node(
         if rotate_deg.abs() > 0.01 {
             tf = tf.post_rotate_at(rotate_deg, cx, cy);
         }
+        if tx.abs() > 0.01 || ty.abs() > 0.01 {
+            tf = tf.post_translate(tx, ty);
+        }
 
         for f in &rnode.node.common.filters {
             if let Filter::Glow { radius, color } = *f {
@@ -228,6 +284,7 @@ fn paint_node(
 
         let mut paint = PixmapPaint::default();
         paint.blend_mode = blend_mode;
+        paint.opacity = alpha;
         if has_transform {
             paint.quality = FilterQuality::Bilinear;
             target.draw_pixmap(0, 0, local.as_ref(), &paint, tf, None);
@@ -271,10 +328,28 @@ fn paint_node_inner(
         }
         NodeKind::Img { src, fit, focus } => {
             let p = resolve_path(base_dir, src);
-            let img = image::open(&p)
-                .map_err(|e| format!("failed to open image '{}': {e}", p.display()))?
-                .to_rgba8();
+            let img = load_rgba_cached(&p)?;
             let fitted = fit_image(&img, w.round().max(1.0) as u32, h.round().max(1.0) as u32, *fit, *focus);
+            let img_pm = rgba_to_pixmap(&fitted)?;
+            target.draw_pixmap(
+                x.round() as i32,
+                y.round() as i32,
+                img_pm.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+        }
+        NodeKind::Video { src, fit, focus, trim_start, frame_rgba, .. } => {
+            let tw = w.round().max(1.0) as u32;
+            let th = h.round().max(1.0) as u32;
+            let frame = if let Some(f) = frame_rgba {
+                Arc::clone(f)
+            } else {
+                let p = resolve_path(base_dir, src);
+                crate::timeline::decode_video_frame_cached(&p, *trim_start, tw, th)?
+            };
+            let fitted = fit_image(&frame, tw, th, *fit, *focus);
             let img_pm = rgba_to_pixmap(&fitted)?;
             target.draw_pixmap(
                 x.round() as i32,
@@ -1483,6 +1558,109 @@ fn fit_image(src: &RgbaImage, tw: u32, th: u32, fit: Fit, focus: Focus) -> RgbaI
     }
 }
 
+/// Directional rectangular clip reveal (`0..1`) for kinetic typography & wipe entrances.
+fn apply_reveal_clip(pm: &mut Pixmap, dir: RevealDir, progress: f32) {
+    let p = progress.clamp(0.0, 1.0);
+    if p >= 0.999 {
+        return;
+    }
+    let w = pm.width() as usize;
+    let h = pm.height() as usize;
+    let (x0, x1, y0, y1) = match dir {
+        RevealDir::Left => (0, (w as f32 * p).round() as usize, 0, h),
+        RevealDir::Right => (w.saturating_sub((w as f32 * p).round() as usize), w, 0, h),
+        RevealDir::Top => (0, w, 0, (h as f32 * p).round() as usize),
+        RevealDir::Bottom => (0, w, h.saturating_sub((h as f32 * p).round() as usize), h),
+        RevealDir::Center => {
+            let rw = (w as f32 * p).round() as usize;
+            let rh = (h as f32 * p).round() as usize;
+            let cx0 = (w - rw) / 2;
+            let cy0 = (h - rh) / 2;
+            (cx0, cx0 + rw, cy0, cy0 + rh)
+        }
+    };
+    let pixels = pm.pixels_mut();
+    for y in 0..h {
+        let row = y * w;
+        if y < y0 || y >= y1 {
+            for x in 0..w {
+                pixels[row + x] = PremultipliedColorU8::TRANSPARENT;
+            }
+        } else {
+            for x in 0..x0.min(w) {
+                pixels[row + x] = PremultipliedColorU8::TRANSPARENT;
+            }
+            for x in x1.min(w)..w {
+                pixels[row + x] = PremultipliedColorU8::TRANSPARENT;
+            }
+        }
+    }
+}
+
+pub fn apply_adjust_filters(
+    target: &mut Pixmap,
+    filters: &[Filter],
+    base_dir: &Path,
+) -> Result<(), String> {
+    let has_mask = filters
+        .iter()
+        .any(|f| darkroom::is_local_mask_filter(f) || matches!(f, Filter::MaskImg { .. }));
+    if !has_mask {
+        return apply_filter_pipe(target, filters, base_dir);
+    }
+    let n = (target.width() * target.height()) as usize;
+    let mut combined = vec![1.0f32; n];
+    let mut grade_filters: Vec<Filter> = Vec::new();
+    for f in filters {
+        if darkroom::is_local_mask_filter(f) || matches!(f, Filter::MaskImg { .. }) {
+            let m = darkroom::compute_local_mask(target, f, base_dir)?;
+            for (dst, mv) in combined.iter_mut().zip(m.iter()) {
+                *dst *= *mv;
+            }
+        } else {
+            grade_filters.push(f.clone());
+        }
+    }
+    if !grade_filters.is_empty() {
+        let mut graded = target.clone();
+        apply_filter_pipe(&mut graded, &grade_filters, base_dir)?;
+        darkroom::blend_pixmap_with_mask(target, &graded, &combined);
+    }
+    Ok(())
+}
+
+/// Executes a filter pipe left-to-right, fusing contiguous darkroom-class filters
+/// into a single Linear-f32 buffer pass to avoid intermediate 8-bit quantization.
+fn apply_filter_pipe(pm: &mut Pixmap, filters: &[Filter], base_dir: &Path) -> Result<(), String> {
+    let mut i = 0;
+    while i < filters.len() {
+        if darkroom::is_darkroom_filter(&filters[i]) {
+            let mut lin = LinearImage::from_pixmap(pm);
+            while i < filters.len() && darkroom::is_darkroom_filter(&filters[i]) {
+                // Fuse adjacent Highlights + Shadows into one Guided Filter pass.
+                if i + 1 < filters.len() {
+                    match (&filters[i], &filters[i + 1]) {
+                        (Filter::Highlights(h), Filter::Shadows(s))
+                        | (Filter::Shadows(s), Filter::Highlights(h)) => {
+                            darkroom::apply_highlights_shadows_pair(&mut lin, *h, *s);
+                            i += 2;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                darkroom::apply_darkroom_filter(&mut lin, &filters[i], base_dir)?;
+                i += 1;
+            }
+            lin.write_to_pixmap(pm);
+        } else {
+            apply_filter(pm, &filters[i], base_dir)?;
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
 fn apply_filter(pm: &mut Pixmap, filter: &Filter, base_dir: &Path) -> Result<(), String> {
     match filter {
         Filter::Blur(radius) => {
@@ -1772,10 +1950,8 @@ fn apply_filter(pm: &mut Pixmap, filter: &Filter, base_dir: &Path) -> Result<(),
         }
         Filter::MaskImg { path, invert } => {
             let full = resolve_path(base_dir, path);
-            let mimg = image::open(&full)
-                .map_err(|e| format!("mask_img '{}': {e}", full.display()))?
-                .to_rgba8();
-            let resized = image::imageops::resize(&mimg, pm.width(), pm.height(), FilterType::Triangle);
+            let mimg = load_rgba_cached(&full).map_err(|e| format!("mask_img: {e}"))?;
+            let resized = image::imageops::resize(mimg.as_ref(), pm.width(), pm.height(), FilterType::Triangle);
             let has_alpha_var = resized.pixels().any(|p| p[3] < 250);
             for (dst, mp) in pm.pixels_mut().iter_mut().zip(resized.pixels()) {
                 let mut m = if has_alpha_var {
@@ -1834,9 +2010,7 @@ fn apply_filter(pm: &mut Pixmap, filter: &Filter, base_dir: &Path) -> Result<(),
         }
         Filter::FillImg { path, fit } => {
             let full = resolve_path(base_dir, path);
-            let img = image::open(&full)
-                .map_err(|e| format!("fill_img '{}': {e}", full.display()))?
-                .to_rgba8();
+            let img = load_rgba_cached(&full).map_err(|e| format!("fill_img: {e}"))?;
             let fitted = fit_image(&img, pm.width(), pm.height(), *fit, Focus::Center);
             let fill_pm = rgba_to_pixmap(&fitted)?;
             let mut mp = PixmapPaint::default();
@@ -1853,6 +2027,42 @@ fn apply_filter(pm: &mut Pixmap, filter: &Filter, base_dir: &Path) -> Result<(),
             if *amount > 0.01 {
                 apply_sharpen(pm, *amount);
             }
+        }
+        Filter::Lens { k1, ca } => {
+            darkroom::apply_lens(pm, *k1, *ca);
+        }
+        Filter::Perspective { pts, normalized } => {
+            darkroom::apply_perspective(pm, *pts, *normalized)?;
+        }
+        Filter::AutoCutout { tolerance, feather } => {
+            darkroom::apply_auto_cutout(pm, *tolerance, *feather);
+        }
+        Filter::MaskRadial { .. }
+        | Filter::MaskLinear { .. }
+        | Filter::MaskLuma { .. }
+        | Filter::MaskSkin { .. } => {
+            let m = darkroom::compute_local_mask(pm, filter, base_dir)?;
+            darkroom::apply_alpha_mask_to_pixmap(pm, &m);
+        }
+        Filter::Exposure(_)
+        | Filter::Highlights(_)
+        | Filter::Shadows(_)
+        | Filter::Whites(_)
+        | Filter::Blacks(_)
+        | Filter::WhiteBalance { .. }
+        | Filter::Curve { .. }
+        | Filter::Hsl { .. }
+        | Filter::SplitTone { .. }
+        | Filter::Clarity(_)
+        | Filter::Dehaze(_)
+        | Filter::Denoise { .. }
+        | Filter::Lut { .. }
+        | Filter::Look { .. }
+        | Filter::ColorMatch { .. }
+        | Filter::AutoTone(_) => {
+            let mut lin = LinearImage::from_pixmap(pm);
+            darkroom::apply_darkroom_filter(&mut lin, filter, base_dir)?;
+            lin.write_to_pixmap(pm);
         }
         Filter::Scrim(_) | Filter::Glass(_) | Filter::Shadow { .. } | Filter::Glow { .. } => {}
     }

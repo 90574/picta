@@ -12,9 +12,11 @@ use std::time::{Duration, Instant};
 use image::ImageEncoder;
 use serde_json::{json, Value};
 
+use crate::darkroom;
 use crate::dsl;
 use crate::font::FontCtx;
 use crate::render;
+use crate::timeline;
 use crate::workflow::{self, TweakOp};
 use crate::{execute_dsl_pixmap, RunOptions};
 
@@ -27,6 +29,8 @@ struct StudioState {
     base_dir: PathBuf,
     dsl: String,
     revision: u64,
+    preview_mp4: Option<PathBuf>,
+    preview_rev: u64,
 }
 
 impl StudioState {
@@ -63,6 +67,8 @@ impl StudioState {
             base_dir,
             dsl,
             revision: 1,
+            preview_mp4: None,
+            preview_rev: 0,
         })
     }
 }
@@ -231,6 +237,7 @@ fn handle_connection(
     let path = parts[1];
 
     let mut content_len = 0usize;
+    let mut range_header: Option<String> = None;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).map_err(|e| e.to_string())? == 0 {
@@ -243,6 +250,8 @@ fn handle_connection(
         if let Some((k, v)) = trimmed.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
                 content_len = v.trim().parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("range") {
+                range_header = Some(v.trim().to_string());
             }
         }
     }
@@ -252,12 +261,37 @@ fn handle_connection(
         reader.read_exact(&mut body_bytes).map_err(|e| e.to_string())?;
     }
 
-    match (method, path) {
+    let (route_path, query) = path.split_once('?').unwrap_or((path, ""));
+    match (method, route_path) {
         ("GET", "/") | ("GET", "/index.html") => {
             write_response(&mut stream, "200 OK", "text/html; charset=utf-8", STUDIO_HTML.as_bytes())?;
         }
         ("GET", "/api/rev") => {
             send_json(&mut stream, Ok(json!({ "revision": state.revision })))?;
+        }
+        ("GET", "/api/preview.mp4") => {
+            if let Some(p) = &state.preview_mp4 {
+                if let Ok(bytes) = std::fs::read(p) {
+                    write_range_response(&mut stream, "video/mp4", &bytes, range_header.as_deref())?;
+                } else {
+                    write_response(&mut stream, "404 Not Found", "text/plain", b"no preview rendered yet")?;
+                }
+            } else {
+                write_response(&mut stream, "404 Not Found", "text/plain", b"no preview rendered yet")?;
+            }
+        }
+        ("GET", "/api/asset") => {
+            let rel = extract_query_param(query, "path").unwrap_or_default();
+            match resolve_safe_asset(&state.base_dir, &rel) {
+                Ok(full) => match std::fs::read(&full) {
+                    Ok(bytes) => {
+                        let mime = guess_mime(&full);
+                        write_range_response(&mut stream, mime, &bytes, range_header.as_deref())?;
+                    }
+                    Err(e) => write_response(&mut stream, "404 Not Found", "text/plain", e.to_string().as_bytes())?,
+                },
+                Err(e) => write_response(&mut stream, "403 Forbidden", "text/plain", e.as_bytes())?,
+            }
         }
         ("GET", "/api/state") => {
             if state.file_path.exists() {
@@ -265,7 +299,7 @@ fn handle_connection(
                     state.dsl = fresh;
                 }
             }
-            let resp = render_json_payload(state, None, false, false, font_ctx);
+            let resp = render_json_payload(state, None, false, false, false, false, 0.0, font_ctx);
             send_json(&mut stream, resp)?;
         }
         ("POST", "/api/switch") => {
@@ -296,8 +330,47 @@ fn handle_connection(
             let preset = payload.get("preset").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
             let strict = payload.get("strict").and_then(|v| v.as_bool()).unwrap_or(false);
             let autofix = payload.get("autofix").and_then(|v| v.as_bool()).unwrap_or(false);
-            let resp = render_json_payload(state, preset, strict, autofix, font_ctx);
+            let compare = payload.get("compare").and_then(|v| v.as_bool()).unwrap_or(false);
+            let draft = payload.get("draft").and_then(|v| v.as_bool()).unwrap_or(false);
+            let at = payload.get("at").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let resp = render_json_payload(state, preset, strict, autofix, compare, draft, at, font_ctx);
             send_json(&mut stream, resp)?;
+        }
+        ("POST", "/api/render-video") => {
+            let payload: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
+            if let Some(d) = payload.get("dsl").and_then(|v| v.as_str()) {
+                state.dsl = d.to_string();
+            }
+            let preset = payload.get("preset").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let draft = payload.get("draft").and_then(|v| v.as_bool()).unwrap_or(true);
+            let size_override = preset.map(dsl::parse_size_or_preset).transpose();
+            let res = size_override.and_then(|so| {
+                let tmp_mp4 = std::env::temp_dir().join(format!("picta_studio_preview_{}.mp4", std::process::id()));
+                let exp = timeline::render_timeline_to_file(
+                    &state.dsl,
+                    &state.base_dir,
+                    &tmp_mp4,
+                    &timeline::ExportOptions {
+                        fps_override: if draft { Some(24) } else { None },
+                        size_override: so,
+                        scale: 1.0,
+                        motion_blur: 1,
+                        range: None,
+                        draft,
+                        quality: 85,
+                    },
+                    None,
+                )?;
+                state.preview_mp4 = Some(tmp_mp4);
+                state.preview_rev += 1;
+                Ok(json!({
+                    "status": "ok",
+                    "url": format!("/api/preview.mp4?v={}", state.preview_rev),
+                    "elapsed_ms": exp["elapsed_ms"],
+                    "frames": exp["frames"],
+                }))
+            });
+            send_json(&mut stream, res)?;
         }
         ("POST", "/api/tweak") => {
             let payload: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
@@ -306,27 +379,100 @@ fn handle_connection(
                 .and_then(|v| v.as_str())
                 .unwrap_or(&state.dsl)
                 .to_string();
-            let node = payload.get("node").and_then(|v| v.as_str()).unwrap_or("");
             let preset = payload.get("preset").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
             let strict = payload.get("strict").and_then(|v| v.as_bool()).unwrap_or(false);
-            let op = if let (Some(prop), Some(val)) = (
-                payload.get("prop").and_then(|v| v.as_str()),
-                payload.get("value").and_then(|v| v.as_str()),
-            ) {
-                TweakOp::Set {
-                    node_id: node.to_string(),
-                    prop: prop.to_string(),
-                    value: val.to_string(),
+            let compare = payload.get("compare").and_then(|v| v.as_bool()).unwrap_or(false);
+            let draft = payload.get("draft").and_then(|v| v.as_bool()).unwrap_or(false);
+            let at = payload.get("at").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+            let is_tl = timeline::is_timeline_dsl(&dsl_src);
+            let resp = if is_tl {
+                // Timeline nodes carry their exact 1-based line number from Studio.
+                let mut cur = dsl_src;
+                let mut err: Option<String> = None;
+                let items: Vec<Value> = if let Some(arr) = payload.get("ops").and_then(|v| v.as_array()) {
+                    arr.clone()
+                } else {
+                    vec![payload.clone()]
+                };
+                for item in items {
+                    let line_no = item
+                        .get("line")
+                        .and_then(|v| v.as_u64())
+                        .or_else(|| payload.get("line").and_then(|v| v.as_u64()))
+                        .unwrap_or(0) as usize;
+                    if line_no == 0 {
+                        err = Some("timeline tweak requires node line number".into());
+                        break;
+                    }
+                    let next = if let (Some(prop), Some(val)) = (
+                        item.get("prop").and_then(|v| v.as_str()),
+                        item.get("value").and_then(|v| v.as_str()),
+                    ) {
+                        workflow::patch_dsl_line_at(&cur, line_no, prop, val)
+                    } else {
+                        let dx = item.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                        let dy = item.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                        workflow::nudge_dsl_line_at(&cur, line_no, dx, dy)
+                    };
+                    match next {
+                        Ok(patched) => cur = patched,
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                match err {
+                    Some(e) => Err(e),
+                    None => {
+                        state.dsl = cur;
+                        render_json_payload(state, preset, strict, false, compare, draft, at, font_ctx)
+                    }
                 }
             } else {
-                let dx = payload.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                let dy = payload.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                TweakOp::Nudge { node_id: node.to_string(), dx, dy }
+                let mut ops: Vec<TweakOp> = Vec::new();
+                if let Some(arr) = payload.get("ops").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        let nid = item.get("node").and_then(|v| v.as_str()).unwrap_or("");
+                        if let (Some(prop), Some(val)) = (
+                            item.get("prop").and_then(|v| v.as_str()),
+                            item.get("value").and_then(|v| v.as_str()),
+                        ) {
+                            ops.push(TweakOp::Set {
+                                node_id: nid.to_string(),
+                                prop: prop.to_string(),
+                                value: val.to_string(),
+                            });
+                        } else {
+                            let dx = item.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let dy = item.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                                ops.push(TweakOp::Nudge { node_id: nid.to_string(), dx, dy });
+                            }
+                        }
+                    }
+                } else {
+                    let node = payload.get("node").and_then(|v| v.as_str()).unwrap_or("");
+                    if let (Some(prop), Some(val)) = (
+                        payload.get("prop").and_then(|v| v.as_str()),
+                        payload.get("value").and_then(|v| v.as_str()),
+                    ) {
+                        ops.push(TweakOp::Set {
+                            node_id: node.to_string(),
+                            prop: prop.to_string(),
+                            value: val.to_string(),
+                        });
+                    } else {
+                        let dx = payload.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                        let dy = payload.get("dy").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                        ops.push(TweakOp::Nudge { node_id: node.to_string(), dx, dy });
+                    }
+                }
+                workflow::apply_tweaks(&dsl_src, &ops).and_then(|(patched, _)| {
+                    state.dsl = patched;
+                    render_json_payload(state, preset, strict, false, compare, draft, at, font_ctx)
+                })
             };
-            let resp = workflow::apply_tweaks(&dsl_src, &[op]).and_then(|(patched, _)| {
-                state.dsl = patched;
-                render_json_payload(state, preset, strict, false, font_ctx)
-            });
             send_json(&mut stream, resp)?;
         }
         ("POST", "/api/load-png") => {
@@ -335,7 +481,7 @@ fn handle_connection(
                 .and_then(|dsl| {
                     state.dsl = dsl;
                     state.revision += 1;
-                    render_json_payload(state, None, false, false, font_ctx)
+                    render_json_payload(state, None, false, false, false, false, 0.0, font_ctx)
                 });
             send_json(&mut stream, resp)?;
         }
@@ -350,18 +496,22 @@ fn handle_connection(
                 .and_then(|_| {
                     let mut synced_out = None;
                     if let Some(out_p) = &state.output_path {
-                        let size_override = preset.map(dsl::parse_size_or_preset).transpose()?;
-                        execute_dsl_pixmap(
-                            &state.dsl,
-                            &state.base_dir,
-                            font_ctx,
-                            RunOptions {
-                                output: Some(out_p),
-                                size_override,
-                                ..RunOptions::default()
-                            },
-                        )?;
-                        synced_out = Some(out_p.display().to_string());
+                        let ext = out_p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+                        let is_video_out = matches!(ext.as_str(), "mp4" | "webm" | "gif");
+                        if !timeline::is_timeline_dsl(&state.dsl) && !is_video_out {
+                            let size_override = preset.map(dsl::parse_size_or_preset).transpose()?;
+                            execute_dsl_pixmap(
+                                &state.dsl,
+                                &state.base_dir,
+                                font_ctx,
+                                RunOptions {
+                                    output: Some(out_p),
+                                    size_override,
+                                    ..RunOptions::default()
+                                },
+                            )?;
+                            synced_out = Some(out_p.display().to_string());
+                        }
                     }
                     Ok(json!({
                         "status": "ok",
@@ -378,20 +528,64 @@ fn handle_connection(
             let format = payload.get("format").and_then(|v| v.as_str()).unwrap_or("png");
             let scale = payload.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
             let quality = payload.get("quality").and_then(|v| v.as_u64()).unwrap_or(90).clamp(1, 100) as u8;
+            let at = payload.get("at").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
             let size_override = preset.map(dsl::parse_size_or_preset).transpose();
-            match size_override.and_then(|so| {
-                execute_dsl_pixmap(
-                    dsl_src,
-                    &state.base_dir,
-                    font_ctx,
-                    RunOptions { scale, quality, size_override: so, ..RunOptions::default() },
-                )
-            }) {
-                Ok((_, pm)) => {
-                    let (mime, bytes) = encode_pixmap_bytes(&pm, format, quality, Some(dsl_src))?;
-                    write_response(&mut stream, "200 OK", mime, &bytes)?;
+            let fmt_lc = format.to_ascii_lowercase();
+            if matches!(fmt_lc.as_str(), "mp4" | "webm" | "gif") && timeline::is_timeline_dsl(dsl_src) {
+                let exp_res = size_override.and_then(|so| {
+                    let tmp = std::env::temp_dir().join(format!("picta_export_{}.{}", std::process::id(), fmt_lc));
+                    timeline::render_timeline_to_file(
+                        dsl_src,
+                        &state.base_dir,
+                        &tmp,
+                        &timeline::ExportOptions {
+                            fps_override: None,
+                            size_override: so,
+                            scale,
+                            motion_blur: 1,
+                            range: None,
+                            draft: false,
+                            quality,
+                        },
+                        None,
+                    )?;
+                    let bytes = std::fs::read(&tmp).map_err(|e| e.to_string())?;
+                    let _ = std::fs::remove_file(&tmp);
+                    let mime = match fmt_lc.as_str() {
+                        "webm" => "video/webm",
+                        "gif" => "image/gif",
+                        _ => "video/mp4",
+                    };
+                    Ok((mime, bytes))
+                });
+                match exp_res {
+                    Ok((mime, bytes)) => write_response(&mut stream, "200 OK", mime, &bytes)?,
+                    Err(e) => send_json(&mut stream, Err(e))?,
                 }
-                Err(e) => send_json(&mut stream, Err(e))?,
+            } else {
+                let img_res = size_override.and_then(|so| {
+                    if timeline::is_timeline_dsl(dsl_src) {
+                        timeline::render_timeline_frame_at(
+                            dsl_src, &state.base_dir, at, so, scale, false, false, false, None, font_ctx,
+                        )
+                        .map(|(_, pm, _)| pm)
+                    } else {
+                        execute_dsl_pixmap(
+                            dsl_src,
+                            &state.base_dir,
+                            font_ctx,
+                            RunOptions { scale, quality, size_override: so, ..RunOptions::default() },
+                        )
+                        .map(|(_, pm)| pm)
+                    }
+                });
+                match img_res {
+                    Ok(pm) => {
+                        let (mime, bytes) = encode_pixmap_bytes(&pm, format, quality, Some(dsl_src))?;
+                        write_response(&mut stream, "200 OK", mime, &bytes)?;
+                    }
+                    Err(e) => send_json(&mut stream, Err(e))?,
+                }
             }
         }
         ("POST", "/api/quit") => {
@@ -408,30 +602,229 @@ fn render_json_payload(
     preset: Option<&str>,
     strict: bool,
     autofix: bool,
+    compare: bool,
+    draft: bool,
+    at: f32,
     font_ctx: &mut FontCtx,
 ) -> Result<Value, String> {
     let size_override = preset.map(dsl::parse_size_or_preset).transpose()?;
-    let (report, pm) = execute_dsl_pixmap(
-        &state.dsl,
-        &state.base_dir,
-        font_ctx,
-        RunOptions {
-            include_nodes: true,
-            strict,
-            autofix,
+    // Interactive draft mode renders at 0.5x scale (~4x faster) and rescales reported node coords to 1x.
+    let render_scale = if draft && !autofix { 0.5 } else { 1.0 };
+    let is_tl = timeline::is_timeline_dsl(&state.dsl);
+    let (mut report, pm, tl_summary) = if is_tl {
+        let (rep, pm, sum) = timeline::render_timeline_frame_at(
+            &state.dsl,
+            &state.base_dir,
+            at,
             size_override,
-            ..RunOptions::default()
-        },
-    )?;
-    let (_, png_bytes) = encode_pixmap_bytes(&pm, "png", 90, None)?;
+            render_scale,
+            true,
+            strict,
+            false,
+            None,
+            font_ctx,
+        )?;
+        (rep, pm, Some(sum))
+    } else {
+        let (rep, pm) = execute_dsl_pixmap(
+            &state.dsl,
+            &state.base_dir,
+            font_ctx,
+            RunOptions {
+                include_nodes: true,
+                strict,
+                autofix,
+                scale: render_scale,
+                size_override,
+                ..RunOptions::default()
+            },
+        )?;
+        (rep, pm, None)
+    };
+    if render_scale < 0.99 {
+        let inv = 1.0 / render_scale;
+        report.size = [
+            (report.size[0] as f32 * inv).round() as u32,
+            (report.size[1] as f32 * inv).round() as u32,
+        ];
+        if let Some(nodes) = &mut report.nodes {
+            for n in nodes.iter_mut() {
+                n.x = (n.x as f32 * inv).round() as i32;
+                n.y = (n.y as f32 * inv).round() as i32;
+                n.w = (n.w as f32 * inv).round() as i32;
+                n.h = (n.h as f32 * inv).round() as i32;
+            }
+        }
+    }
+    let histogram = darkroom::compute_histogram(&pm);
+    // Use fast JPEG wire encoding when opaque (~15x faster than lossless PNG); keep PNG when alpha is present.
+    let has_alpha = pm.pixels().iter().step_by(7).any(|p| p.alpha() < 250);
+    let (wire_fmt, wire_q) = if has_alpha {
+        ("png", 90)
+    } else if draft {
+        ("jpg", 78)
+    } else {
+        ("jpg", 92)
+    };
+    let (img_mime, img_bytes) = encode_pixmap_bytes(&pm, wire_fmt, wire_q, None)?;
+    let before_b64 = if compare {
+        let before_pm = if is_tl {
+            timeline::render_timeline_frame_at(
+                &state.dsl,
+                &state.base_dir,
+                at,
+                size_override,
+                render_scale,
+                false,
+                false,
+                true,
+                None,
+                font_ctx,
+            )?
+            .1
+        } else {
+            execute_dsl_pixmap(
+                &state.dsl,
+                &state.base_dir,
+                font_ctx,
+                RunOptions {
+                    include_nodes: false,
+                    strict: false,
+                    autofix: false,
+                    scale: render_scale,
+                    strip_darkroom: true,
+                    size_override,
+                    ..RunOptions::default()
+                },
+            )?
+            .1
+        };
+        let (_, b_bytes) = encode_pixmap_bytes(&before_pm, wire_fmt, wire_q, None)?;
+        Some(base64_encode(&b_bytes))
+    } else {
+        None
+    };
+    let img_b64 = base64_encode(&img_bytes);
     Ok(json!({
         "file": state.file_path.file_name().and_then(|s| s.to_str()).unwrap_or("spec.picta"),
         "output": state.output_path.as_ref().and_then(|p| p.file_name()).and_then(|s| s.to_str()),
         "revision": state.revision,
         "dsl": state.dsl,
-        "png_b64": base64_encode(&png_bytes),
+        "draft": draft,
+        "img_mime": img_mime,
+        "png_b64": img_b64,
+        "before_png_b64": before_b64,
+        "histogram": histogram,
+        "timeline": tl_summary,
         "report": report,
     }))
+}
+
+pub fn resolve_safe_asset(base_dir: &Path, rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty() {
+        return Err("missing asset path".into());
+    }
+    let root = std::fs::canonicalize(base_dir).map_err(|e| format!("invalid base_dir: {e}"))?;
+    let cand = if Path::new(rel).is_absolute() {
+        PathBuf::from(rel)
+    } else {
+        root.join(rel)
+    };
+    let canon = std::fs::canonicalize(&cand).map_err(|e| format!("asset not found: {e}"))?;
+    if !canon.starts_with(&root) {
+        return Err(format!("asset path '{}' escapes workspace base_dir", rel));
+    }
+    Ok(canon)
+}
+
+fn extract_query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(url_decode(v));
+            }
+        }
+    }
+    None
+}
+
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn guess_mime(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "m4a" | "aac" => "audio/mp4",
+        "ogg" => "audio/ogg",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        _ => "application/octet-stream",
+    }
+}
+
+fn write_range_response(
+    stream: &mut TcpStream,
+    content_type: &str,
+    body: &[u8],
+    range_hdr: Option<&str>,
+) -> Result<(), String> {
+    let total = body.len();
+    if let Some(rh) = range_hdr.and_then(|r| r.strip_prefix("bytes=")) {
+        if let Some((a, b)) = rh.split_once('-') {
+            let start = a.trim().parse::<usize>().unwrap_or(0).min(total.saturating_sub(1));
+            let end = if b.trim().is_empty() {
+                total.saturating_sub(1)
+            } else {
+                b.trim().parse::<usize>().unwrap_or(total.saturating_sub(1)).min(total.saturating_sub(1))
+            };
+            if start <= end && total > 0 {
+                let slice = &body[start..=end];
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+                    slice.len()
+                );
+                stream.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+                stream.write_all(slice).map_err(|e| e.to_string())?;
+                return stream.flush().map_err(|e| e.to_string());
+            }
+        }
+    }
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).map_err(|e| e.to_string())?;
+    stream.write_all(body).map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())
 }
 
 fn encode_pixmap_bytes(
