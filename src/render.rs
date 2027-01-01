@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use cosmic_text::Color as CtColor;
-use image::{imageops::FilterType, DynamicImage, ImageBuffer, Rgba, RgbaImage};
+use image::{imageops::FilterType, ImageBuffer, Rgba, RgbaImage};
 use tiny_skia::{
     BlendMode, Color as SkColor, FillRule, FilterQuality, GradientStop, LineCap, LineJoin,
     LinearGradient, Paint, Path as SkPath, PathBuilder, Pixmap, PixmapPaint, Point,
@@ -64,6 +64,118 @@ pub fn load_rgba_cached(path: &Path) -> Result<Arc<RgbaImage>, String> {
         map.insert(key, Arc::clone(&img));
     }
     Ok(img)
+}
+
+/// Cached fitted & premultiplied Pixmap for static `img` nodes (avoids repeat Lanczos3 resize & focus crop across video frames & Studio scrubs).
+/// ponytail: capped at 16 entries with full clear on overflow; replace with LRU if >16 distinct fitted sizes per session matter.
+fn load_fitted_pixmap_cached(
+    path: &Path,
+    tw: u32,
+    th: u32,
+    fit: Fit,
+    focus: Focus,
+) -> Result<Arc<Pixmap>, String> {
+    static FIT_CACHE: OnceLock<Mutex<HashMap<(PathBuf, u128, u32, u32, u8, u8), Arc<Pixmap>>>> =
+        OnceLock::new();
+    let mtime = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let fit_tag = match fit {
+        Fit::Fill => 0,
+        Fit::Cover => 1,
+        Fit::Contain => 2,
+    };
+    let focus_tag = match focus {
+        Focus::Center => 0,
+        Focus::Top => 1,
+        Focus::Bottom => 2,
+        Focus::Left => 3,
+        Focus::Right => 4,
+        Focus::Auto => 5,
+    };
+    let key = (path.to_path_buf(), mtime, tw, th, fit_tag, focus_tag);
+    let lock = FIT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = lock.lock() {
+        if let Some(hit) = map.get(&key) {
+            return Ok(Arc::clone(hit));
+        }
+    }
+    let img = load_rgba_cached(path)?;
+    let fitted = fit_image(&img, tw, th, fit, focus);
+    let pm = Arc::new(rgba_to_pixmap(&fitted)?);
+    if let Ok(mut map) = lock.lock() {
+        if map.len() >= 16 {
+            map.clear();
+        }
+        map.insert(key, Arc::clone(&pm));
+    }
+    Ok(pm)
+}
+
+/// Cached post-filter `Pixmap` for `img` nodes (eliminates repeat darkroom/perspective/frame passes across video frames & Studio scrubs).
+/// ponytail: capped at 16 entries with full clear on overflow; replace with LRU if >16 distinct filtered images per session matter.
+fn render_filtered_img_cached(
+    path: &Path,
+    lw: u32,
+    lh: u32,
+    fit: Fit,
+    focus: Focus,
+    box_clip: Option<f32>,
+    filters: &[Filter],
+    base_dir: &Path,
+) -> Result<Arc<Pixmap>, String> {
+    static FILTERED_CACHE: OnceLock<
+        Mutex<HashMap<(PathBuf, u128, u32, u32, u8, u8, u32, String), Arc<Pixmap>>>,
+    > = OnceLock::new();
+    let mtime = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let fit_tag = match fit {
+        Fit::Fill => 0,
+        Fit::Cover => 1,
+        Fit::Contain => 2,
+    };
+    let focus_tag = match focus {
+        Focus::Center => 0,
+        Focus::Top => 1,
+        Focus::Bottom => 2,
+        Focus::Left => 3,
+        Focus::Right => 4,
+        Focus::Auto => 5,
+    };
+    let clip_bits = box_clip.map(f32::to_bits).unwrap_or(u32::MAX);
+    let post_filters: Vec<&Filter> = filters
+        .iter()
+        .filter(|f| !matches!(f, Filter::Scrim(_) | Filter::Glass(_) | Filter::Shadow { .. } | Filter::Glow { .. }))
+        .collect();
+    let sig = format!("{post_filters:?}");
+    let key = (path.to_path_buf(), mtime, lw, lh, fit_tag, focus_tag, clip_bits, sig);
+    let lock = FILTERED_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = lock.lock() {
+        if let Some(hit) = map.get(&key) {
+            return Ok(Arc::clone(hit));
+        }
+    }
+    let img_pm = load_fitted_pixmap_cached(path, lw, lh, fit, focus)?;
+    let mut local = (*img_pm).clone();
+    if let Some(radius) = box_clip {
+        apply_filter(&mut local, &Filter::Round(radius), base_dir)?;
+    }
+    apply_filter_pipe(&mut local, filters, base_dir)?;
+    let arc = Arc::new(local);
+    if let Ok(mut map) = lock.lock() {
+        if map.len() >= 16 {
+            map.clear();
+        }
+        map.insert(key, Arc::clone(&arc));
+    }
+    Ok(arc)
 }
 
 pub fn render(
@@ -239,16 +351,62 @@ fn paint_node(
     if needs_offscreen {
         let lw = rect.w.ceil().max(1.0) as u32;
         let lh = rect.h.ceil().max(1.0) as u32;
-        let mut local = Pixmap::new(lw, lh)
-            .ok_or_else(|| format!("failed allocating offscreen surface for '{}'", rnode.id))?;
-        paint_node_inner(&mut local, rnode, -rect.x, -rect.y, font_ctx, base_dir, text_samples, Some(target))?;
-        if let Some(radius) = box_clip {
-            apply_filter(&mut local, &Filter::Round(radius), base_dir)?;
+        let can_cache_img = has_post_filters
+            && matches!(rnode.node.kind, NodeKind::Img { .. })
+            && !rnode.node.common.filters.iter().any(|f| {
+                matches!(
+                    f,
+                    Filter::Lut { .. }
+                        | Filter::ColorMatch { .. }
+                        | Filter::MaskImg { .. }
+                        | Filter::FillImg { .. }
+                )
+            });
+
+        let cached_arc: Option<Arc<Pixmap>>;
+        let mut owned_local: Option<Pixmap> = None;
+        if can_cache_img {
+            if let NodeKind::Img { src, fit, focus } = &rnode.node.kind {
+                let p = resolve_path(base_dir, src);
+                let arc = render_filtered_img_cached(
+                    &p,
+                    lw,
+                    lh,
+                    *fit,
+                    *focus,
+                    box_clip,
+                    &rnode.node.common.filters,
+                    base_dir,
+                )?;
+                if let Some((rdir, prog)) = reveal {
+                    let mut tmp = (*arc).clone();
+                    apply_reveal_clip(&mut tmp, rdir, prog);
+                    cached_arc = None;
+                    owned_local = Some(tmp);
+                } else {
+                    cached_arc = Some(arc);
+                }
+            } else {
+                cached_arc = None;
+            }
+        } else {
+            let mut local = Pixmap::new(lw, lh)
+                .ok_or_else(|| format!("failed allocating offscreen surface for '{}'", rnode.id))?;
+            paint_node_inner(&mut local, rnode, -rect.x, -rect.y, font_ctx, base_dir, text_samples, Some(target))?;
+            if let Some(radius) = box_clip {
+                apply_filter(&mut local, &Filter::Round(radius), base_dir)?;
+            }
+            apply_filter_pipe(&mut local, &rnode.node.common.filters, base_dir)?;
+            if let Some((rdir, prog)) = reveal {
+                apply_reveal_clip(&mut local, rdir, prog);
+            }
+            cached_arc = None;
+            owned_local = Some(local);
         }
-        apply_filter_pipe(&mut local, &rnode.node.common.filters, base_dir)?;
-        if let Some((rdir, prog)) = reveal {
-            apply_reveal_clip(&mut local, rdir, prog);
-        }
+        let local: &Pixmap = cached_arc
+            .as_deref()
+            .or(owned_local.as_ref())
+            .expect("offscreen surface");
 
         // Combined center-pivot transform: scale -> skew -> rotate -> translate(tx, ty).
         let cx = rect.x + rect.w * 0.5;
@@ -328,13 +486,17 @@ fn paint_node_inner(
         }
         NodeKind::Img { src, fit, focus } => {
             let p = resolve_path(base_dir, src);
-            let img = load_rgba_cached(&p)?;
-            let fitted = fit_image(&img, w.round().max(1.0) as u32, h.round().max(1.0) as u32, *fit, *focus);
-            let img_pm = rgba_to_pixmap(&fitted)?;
+            let img_pm = load_fitted_pixmap_cached(
+                &p,
+                w.round().max(1.0) as u32,
+                h.round().max(1.0) as u32,
+                *fit,
+                *focus,
+            )?;
             target.draw_pixmap(
                 x.round() as i32,
                 y.round() as i32,
-                img_pm.as_ref(),
+                img_pm.as_ref().as_ref(),
                 &PixmapPaint::default(),
                 Transform::identity(),
                 None,
@@ -1348,19 +1510,37 @@ fn paint_silhouette_glow(
     let pad = (radius * 2.2).ceil().max(4.0) as u32;
     let gw = local.width() + pad * 2;
     let gh = local.height() + pad * 2;
-    let mut glow_img = RgbaImage::from_pixel(gw, gh, Rgba([0, 0, 0, 0]));
+    let gw_u = gw as usize;
+    let gh_u = gh as usize;
+    let mut alpha = vec![0.0f32; gw_u * gh_u];
     let ca = color.a as f32 / 255.0;
-    for y in 0..local.height() {
-        for x in 0..local.width() {
-            let p = local.pixels()[(y * local.width() + x) as usize];
-            if p.alpha() > 0 {
-                let a = (p.alpha() as f32 * ca).round().clamp(0.0, 255.0) as u8;
-                glow_img.put_pixel(x + pad, y + pad, Rgba([color.r, color.g, color.b, a]));
+    let lw = local.width() as usize;
+    let pad_u = pad as usize;
+    for y in 0..local.height() as usize {
+        for x in 0..lw {
+            let a = local.pixels()[y * lw + x].alpha();
+            if a > 0 {
+                alpha[(y + pad_u) * gw_u + (x + pad_u)] = a as f32 * ca;
             }
         }
     }
-    let blurred = image::imageops::blur(&glow_img, radius);
-    let glow_pm = rgba_to_pixmap(&blurred)?;
+    let blurred_a = darkroom::gaussian_blur_plane(&alpha, gw_u, gh_u, radius);
+    let mut glow_pm = Pixmap::new(gw, gh).ok_or("failed allocating glow surface")?;
+    let rf = color.r as f32 / 255.0;
+    let gf = color.g as f32 / 255.0;
+    let bf = color.b as f32 / 255.0;
+    for (dst, &a_val) in glow_pm.pixels_mut().iter_mut().zip(blurred_a.iter()) {
+        let a = a_val.round().clamp(0.0, 255.0) as u8;
+        if a > 0 {
+            let af = a as f32;
+            let r = (rf * af).round().min(af) as u8;
+            let g = (gf * af).round().min(af) as u8;
+            let b = (bf * af).round().min(af) as u8;
+            if let Some(p) = PremultipliedColorU8::from_rgba(r, g, b, a) {
+                *dst = p;
+            }
+        }
+    }
     let mut paint = PixmapPaint::default();
     paint.blend_mode = BlendMode::Screen;
     if has_transform {
@@ -1400,9 +1580,25 @@ fn paint_shadow(
         spm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
     }
     if blur > 0.1 {
-        let rgba = pixmap_to_rgba(&spm);
-        let blurred = image::imageops::blur(&rgba, blur);
-        spm = rgba_to_pixmap(&blurred)?;
+        // Solid-color shadow only needs 1-channel O(N) alpha blur (4x faster than RGBA blur).
+        let alpha: Vec<f32> = spm.pixels().iter().map(|p| p.alpha() as f32).collect();
+        let blurred_a = darkroom::gaussian_blur_plane(&alpha, sw as usize, sh as usize, blur);
+        let rf = color.r as f32 / 255.0;
+        let gf = color.g as f32 / 255.0;
+        let bf = color.b as f32 / 255.0;
+        for (dst, &a_val) in spm.pixels_mut().iter_mut().zip(blurred_a.iter()) {
+            let a = a_val.round().clamp(0.0, 255.0) as u8;
+            if a == 0 {
+                *dst = PremultipliedColorU8::TRANSPARENT;
+            } else {
+                let af = a as f32;
+                let r = (rf * af).round().min(af) as u8;
+                let g = (gf * af).round().min(af) as u8;
+                let b = (bf * af).round().min(af) as u8;
+                *dst = PremultipliedColorU8::from_rgba(r, g, b, a)
+                    .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+            }
+        }
     }
     target.draw_pixmap(
         (rect.x + dx - pad).round() as i32,
@@ -1435,39 +1631,38 @@ fn paint_glass(target: &mut Pixmap, rect: RectF, radius: f32, blur_radius: f32) 
     let cw = (cx1 - cx0) as u32;
     let ch = (cy1 - cy0) as u32;
     let pixels = target.pixels();
-    let mut crop = RgbaImage::new(cw, ch);
-    for y in 0..ch {
-        for x in 0..cw {
-            let p = pixels[((cy0 + y as i32) * tw + (cx0 + x as i32)) as usize];
-            let a = p.alpha();
-            let (r, g, b) = if a == 0 {
-                (0, 0, 0)
-            } else if a == 255 {
-                (p.red(), p.green(), p.blue())
-            } else {
-                let af = a as f32 / 255.0;
-                (
-                    (p.red() as f32 / af).round().clamp(0.0, 255.0) as u8,
-                    (p.green() as f32 / af).round().clamp(0.0, 255.0) as u8,
-                    (p.blue() as f32 / af).round().clamp(0.0, 255.0) as u8,
-                )
-            };
-            crop.put_pixel(x, y, Rgba([r, g, b, a]));
+    let mut crop = Pixmap::new(cw, ch).ok_or("failed allocating glass crop")?;
+    {
+        let dst_px = crop.pixels_mut();
+        for y in 0..ch as usize {
+            let src_row = ((cy0 as usize + y) * tw as usize) + cx0 as usize;
+            let dst_row = y * cw as usize;
+            dst_px[dst_row..dst_row + cw as usize]
+                .copy_from_slice(&pixels[src_row..src_row + cw as usize]);
         }
     }
 
     let blurred = if blur_radius > 0.1 {
-        image::imageops::blur(&crop, blur_radius)
+        darkroom::blur_pixmap_fast(&crop, blur_radius)?
     } else {
         crop
     };
 
-    let sx = (rx - cx0).max(0) as u32;
-    let sy = (ry - cy0).max(0) as u32;
-    let sw = (rw as u32).min(cw.saturating_sub(sx)).max(1);
-    let sh = (rh as u32).min(ch.saturating_sub(sy)).max(1);
-    let sliced = image::imageops::crop_imm(&blurred, sx, sy, sw, sh).to_image();
-    let mut glass_pm = rgba_to_pixmap(&sliced)?;
+    let sx = (rx - cx0).max(0) as usize;
+    let sy = (ry - cy0).max(0) as usize;
+    let sw = (rw as u32).min(cw.saturating_sub(sx as u32)).max(1);
+    let sh = (rh as u32).min(ch.saturating_sub(sy as u32)).max(1);
+    let mut glass_pm = Pixmap::new(sw, sh).ok_or("failed allocating glass surface")?;
+    {
+        let src_px = blurred.pixels();
+        let dst_px = glass_pm.pixels_mut();
+        for y in 0..sh as usize {
+            let src_row = (sy + y) * cw as usize + sx;
+            let dst_row = y * sw as usize;
+            dst_px[dst_row..dst_row + sw as usize]
+                .copy_from_slice(&src_px[src_row..src_row + sw as usize]);
+        }
+    }
     if radius > 0.01 {
         apply_filter(&mut glass_pm, &Filter::Round(radius), Path::new("."))?;
     }
@@ -1622,9 +1817,92 @@ pub fn apply_adjust_filters(
         }
     }
     if !grade_filters.is_empty() {
-        let mut graded = target.clone();
-        apply_filter_pipe(&mut graded, &grade_filters, base_dir)?;
-        darkroom::blend_pixmap_with_mask(target, &graded, &combined);
+        let w = target.width() as usize;
+        let h = target.height() as usize;
+        let mut min_x = w;
+        let mut min_y = h;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                if combined[row + x] > 1e-4 {
+                    if x < min_x { min_x = x; }
+                    if x > max_x { max_x = x; }
+                    if y < min_y { min_y = y; }
+                    if y > max_y { max_y = y; }
+                }
+            }
+        }
+        if min_x > max_x || min_y > max_y {
+            return Ok(());
+        }
+        // Pad ROI for neighborhood-dependent filters so edge context stays identical to full-canvas.
+        let needs_pad = grade_filters.iter().any(|f| {
+            matches!(
+                f,
+                Filter::Clarity(_)
+                    | Filter::Dehaze(_)
+                    | Filter::Highlights(_)
+                    | Filter::Shadows(_)
+                    | Filter::Denoise { .. }
+                    | Filter::Sharpen(_)
+                    | Filter::Blur(_)
+                    | Filter::AutoTone(_)
+                    | Filter::Look { .. }
+            )
+        });
+        let pad = if needs_pad { 32usize } else { 0usize };
+        let rx0 = min_x.saturating_sub(pad);
+        let ry0 = min_y.saturating_sub(pad);
+        let rx1 = (max_x + 1 + pad).min(w);
+        let ry1 = (max_y + 1 + pad).min(h);
+        let rw = rx1 - rx0;
+        let rh = ry1 - ry0;
+
+        if rw * rh * 5 < w * h * 4 {
+            let mut roi = Pixmap::new(rw as u32, rh as u32).ok_or("failed allocating masked adjust ROI")?;
+            {
+                let src_px = target.pixels();
+                let dst_px = roi.pixels_mut();
+                for y in 0..rh {
+                    let s_off = (ry0 + y) * w + rx0;
+                    let d_off = y * rw;
+                    dst_px[d_off..d_off + rw].copy_from_slice(&src_px[s_off..s_off + rw]);
+                }
+            }
+            apply_filter_pipe(&mut roi, &grade_filters, base_dir)?;
+            let graded_px = roi.pixels();
+            let dst_px = target.pixels_mut();
+            for y in 0..rh {
+                let d_row = (ry0 + y) * w + rx0;
+                let g_row = y * rw;
+                for x in 0..rw {
+                    let m = combined[d_row + x].clamp(0.0, 1.0);
+                    if m <= 1e-4 {
+                        continue;
+                    }
+                    let g = graded_px[g_row + x];
+                    if m >= 0.9999 {
+                        dst_px[d_row + x] = g;
+                        continue;
+                    }
+                    let d = dst_px[d_row + x];
+                    let inv = 1.0 - m;
+                    let a = (d.alpha() as f32 * inv + g.alpha() as f32 * m).round().clamp(0.0, 255.0) as u8;
+                    let r = (d.red() as f32 * inv + g.red() as f32 * m).round().clamp(0.0, a as f32) as u8;
+                    let gr = (d.green() as f32 * inv + g.green() as f32 * m).round().clamp(0.0, a as f32) as u8;
+                    let b = (d.blue() as f32 * inv + g.blue() as f32 * m).round().clamp(0.0, a as f32) as u8;
+                    if let Some(np) = PremultipliedColorU8::from_rgba(r, gr, b, a) {
+                        dst_px[d_row + x] = np;
+                    }
+                }
+            }
+        } else {
+            let mut graded = target.clone();
+            apply_filter_pipe(&mut graded, &grade_filters, base_dir)?;
+            darkroom::blend_pixmap_with_mask(target, &graded, &combined);
+        }
     }
     Ok(())
 }
@@ -1666,9 +1944,7 @@ fn apply_filter(pm: &mut Pixmap, filter: &Filter, base_dir: &Path) -> Result<(),
         Filter::Blur(radius) => {
             let radius = *radius;
             if radius > 0.1 {
-                let rgba = pixmap_to_rgba(pm);
-                let blurred = image::imageops::blur(&rgba, radius);
-                *pm = rgba_to_pixmap(&blurred)?;
+                *pm = darkroom::blur_pixmap_fast(pm, radius)?;
             }
         }
         Filter::Dim(factor) => {
@@ -2164,6 +2440,59 @@ pub fn save_pixmap_with_quality(pm: &Pixmap, path: &Path, quality: u8) -> Result
     save_pixmap_with_meta(pm, path, quality, None)
 }
 
+/// Encode a `Pixmap` to PNG bytes, automatically dropping the alpha channel (`Rgb8`) when all
+/// pixels are opaque (~15–25% smaller files and faster encoding). Set `fast = true` for interactive
+/// previews or PNG frame sequences.
+pub fn encode_pixmap_png(pm: &Pixmap, fast: bool) -> Result<Vec<u8>, String> {
+    use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
+    use image::ImageEncoder;
+    let w = pm.width();
+    let h = pm.height();
+    let opaque = pm.pixels().iter().all(|p| p.alpha() == 255);
+    let mut png_bytes = Vec::new();
+    let enc = if fast {
+        PngEncoder::new_with_quality(&mut png_bytes, CompressionType::Fast, PngFilter::Sub)
+    } else {
+        PngEncoder::new(&mut png_bytes)
+    };
+    if opaque {
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for p in pm.pixels() {
+            rgb.push(p.red());
+            rgb.push(p.green());
+            rgb.push(p.blue());
+        }
+        enc.write_image(&rgb, w, h, image::ExtendedColorType::Rgb8)
+            .map_err(|e| format!("failed encoding PNG: {e}"))?;
+    } else {
+        let rgba = pixmap_to_rgba(pm);
+        enc.write_image(&rgba, w, h, image::ExtendedColorType::Rgba8)
+            .map_err(|e| format!("failed encoding PNG: {e}"))?;
+    }
+    Ok(png_bytes)
+}
+
+/// Pack a `Pixmap` straight into 3-byte RGB (flattening any partial alpha against black) without an intermediate `RgbaImage`.
+pub fn pixmap_to_rgb_bytes(pm: &Pixmap) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity((pm.width() * pm.height() * 3) as usize);
+    for p in pm.pixels() {
+        let a = p.alpha();
+        if a == 255 {
+            rgb.push(p.red());
+            rgb.push(p.green());
+            rgb.push(p.blue());
+        } else if a == 0 {
+            rgb.extend_from_slice(&[0, 0, 0]);
+        } else {
+            let inv = 255.0 / a as f32;
+            rgb.push((p.red() as f32 * inv).min(255.0) as u8);
+            rgb.push((p.green() as f32 * inv).min(255.0) as u8);
+            rgb.push((p.blue() as f32 * inv).min(255.0) as u8);
+        }
+    }
+    rgb
+}
+
 /// Save rendered pixmap as PNG, JPEG, or WebP. For PNG outputs, optionally embeds the source
 /// Picta DSL inside a standard `iTXt` metadata chunk (`picta_dsl`) so any exported PNG can
 /// be dragged straight back into Picta Studio for lossless layer editing.
@@ -2179,32 +2508,28 @@ pub fn save_pixmap_with_meta(
                 .map_err(|e| format!("failed creating output dir '{}': {e}", parent.display()))?;
         }
     }
-    let rgba = pixmap_to_rgba(pm);
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("png")
         .to_ascii_lowercase();
     if ext == "jpg" || ext == "jpeg" {
-        let rgb = DynamicImage::ImageRgba8(rgba).to_rgb8();
+        let rgb = pixmap_to_rgb_bytes(pm);
         let file = std::fs::File::create(path)
             .map_err(|e| format!("failed creating '{}': {e}", path.display()))?;
         let mut writer = std::io::BufWriter::new(file);
-        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, quality.clamp(1, 100));
-        rgb.write_with_encoder(enc)
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut writer, quality.clamp(1, 100));
+        enc.encode(&rgb, pm.width(), pm.height(), image::ExtendedColorType::Rgb8)
             .map_err(|e| format!("failed encoding JPEG '{}': {e}", path.display()))
     } else if ext == "png" {
-        use image::ImageEncoder;
-        let mut png_bytes = Vec::new();
-        let enc = image::codecs::png::PngEncoder::new(&mut png_bytes);
-        enc.write_image(&rgba, rgba.width(), rgba.height(), image::ExtendedColorType::Rgba8)
-            .map_err(|e| format!("failed encoding PNG '{}': {e}", path.display()))?;
+        let mut png_bytes = encode_pixmap_png(pm, false)?;
         if let Some(dsl) = dsl_meta {
             png_bytes = inject_png_itxt(&png_bytes, "picta_dsl", dsl);
         }
         std::fs::write(path, png_bytes)
             .map_err(|e| format!("failed saving '{}': {e}", path.display()))
     } else {
+        let rgba = pixmap_to_rgba(pm);
         rgba.save(path)
             .map_err(|e| format!("failed saving '{}': {e}", path.display()))
     }

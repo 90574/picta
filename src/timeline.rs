@@ -2,11 +2,11 @@
 //! decoder & audio mixer, multi-core `std::thread::scope` exporter, and storyboard QA.
 //! Zero external crate dependencies.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Instant, UNIX_EPOCH};
 
 use image::RgbaImage;
@@ -1074,8 +1074,8 @@ fn eval_scene_at(
     strip_darkroom: bool,
     for_oracle: bool,
     font_ctx: &mut FontCtx,
-    predecoded_videos: Option<&HashMap<(usize, usize), Arc<RgbaImage>>>,
-    frame_idx: usize,
+    predecoded_videos: Option<&HashMap<usize, Arc<RgbaImage>>>,
+    _frame_idx: usize,
 ) -> Result<EvalFrame, String> {
     let bg_str = scene.bg_raw.as_deref().unwrap_or(&tl.bg_raw);
     let has_camera = scene.camera.is_some();
@@ -1124,8 +1124,7 @@ fn eval_scene_at(
         scale: f32,
         strip_darkroom: bool,
         for_oracle: bool,
-        predecoded: Option<&HashMap<(usize, usize), Arc<RgbaImage>>>,
-        frame_idx: usize,
+        predecoded: Option<&HashMap<usize, Arc<RgbaImage>>>,
     ) -> Result<(), String> {
         if strip_darkroom {
             nodes.retain(|n| !matches!(n.kind, NodeKind::Adjust));
@@ -1145,7 +1144,7 @@ fn eval_scene_at(
                     ..
                 } = &mut n.kind
                 {
-                    if let Some(img) = predecoded.and_then(|m| m.get(&(sl.orig_line, frame_idx))) {
+                    if let Some(img) = predecoded.and_then(|m| m.get(&sl.orig_line)) {
                         *frame_rgba = Some(Arc::clone(img));
                     } else {
                         let t_node = (local_t - sl.in_t).max(0.0);
@@ -1181,7 +1180,6 @@ fn eval_scene_at(
                 strip_darkroom,
                 for_oracle,
                 predecoded,
-                frame_idx,
             )?;
         }
         Ok(())
@@ -1198,7 +1196,6 @@ fn eval_scene_at(
         strip_darkroom,
         for_oracle,
         predecoded_videos,
-        frame_idx,
     )?;
 
     doc.scale_by(scale);
@@ -1380,7 +1377,7 @@ fn eval_timeline_at(
     strip_darkroom: bool,
     for_oracle: bool,
     font_ctx: &mut FontCtx,
-    predecoded_videos: Option<&HashMap<(usize, usize), Arc<RgbaImage>>>,
+    predecoded_videos: Option<&HashMap<usize, Arc<RgbaImage>>>,
     frame_idx: usize,
 ) -> Result<(EvalFrame, bool), String> {
     let t = t.clamp(0.0, (tl.duration - 1e-4).max(0.0));
@@ -1773,17 +1770,72 @@ pub fn decode_video_frame_cached(
     Ok(img)
 }
 
-/// Sequentially decode all needed frames of any `video` clips referenced in the timeline
-/// via one continuous `ffmpeg` pipe per clip (zero seek overhead during multi-core export).
-fn predecode_export_videos(
+/// Streaming `ffmpeg` video decoder for one timeline `video` clip (constant O(1) RAM during export).
+struct ExportVideoStream {
+    orig_line: usize,
+    f0: usize,
+    f1: usize,
+    next_f: usize,
+    dw: u32,
+    dh: u32,
+    child: Option<Child>,
+    stdout: Option<ChildStdout>,
+    last_img: Option<Arc<RgbaImage>>,
+}
+
+impl ExportVideoStream {
+    fn read_for_frame(&mut self, f: usize) -> Result<Option<Arc<RgbaImage>>, String> {
+        if f < self.f0 || f >= self.f1 {
+            return Ok(None);
+        }
+        let frame_bytes = (self.dw * self.dh * 4) as usize;
+        while self.next_f <= f {
+            if let Some(stdout) = self.stdout.as_mut() {
+                let mut buf = vec![0u8; frame_bytes];
+                if read_exact_or_eof(stdout, &mut buf)? {
+                    let img = Arc::new(
+                        RgbaImage::from_raw(self.dw, self.dh, buf)
+                            .ok_or("invalid video RGBA frame")?,
+                    );
+                    self.last_img = Some(img);
+                } else {
+                    self.close();
+                }
+            }
+            self.next_f += 1;
+        }
+        if f + 1 >= self.f1 {
+            self.close();
+        }
+        Ok(self.last_img.clone())
+    }
+
+    fn close(&mut self) {
+        self.stdout = None;
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Drop for ExportVideoStream {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Open one streaming `ffmpeg` pipe per `video` clip referenced in the timeline (zero seek overhead,
+/// bounded memory — frames are read on demand as the main thread dispatches each frame).
+fn open_export_video_streams(
     tl: &TimelineDoc,
     base_dir: &Path,
     fps: u32,
     scale: f32,
     start_frame: usize,
     end_frame: usize,
-) -> Result<(HashMap<(usize, usize), Arc<RgbaImage>>, Vec<AudioTrack>), String> {
-    let mut frames_map: HashMap<(usize, usize), Arc<RgbaImage>> = HashMap::new();
+) -> Result<(Vec<ExportVideoStream>, Vec<AudioTrack>), String> {
+    let mut streams: Vec<ExportVideoStream> = Vec::new();
     let mut video_audio: Vec<AudioTrack> = Vec::new();
 
     for sc in &tl.scenes {
@@ -1846,26 +1898,34 @@ fn predecode_export_videos(
             let mut child = cmd
                 .spawn()
                 .map_err(|e| format!("ffmpeg required for video '{}': {e}", full_path.display()))?;
-            let mut stdout = child.stdout.take().ok_or("failed capturing ffmpeg video pipe")?;
-            let frame_bytes = (dw * dh * 4) as usize;
-            let mut last_img: Option<Arc<RgbaImage>> = None;
-            for f in f0..f1 {
-                let mut buf = vec![0u8; frame_bytes];
-                if read_exact_or_eof(&mut stdout, &mut buf)? {
-                    let img = Arc::new(
-                        RgbaImage::from_raw(dw, dh, buf).ok_or("invalid video RGBA frame")?,
-                    );
-                    last_img = Some(Arc::clone(&img));
-                    frames_map.insert((sl.orig_line, f), img);
-                } else if let Some(prev) = &last_img {
-                    frames_map.insert((sl.orig_line, f), Arc::clone(prev));
-                }
-            }
-            let _ = child.kill();
-            let _ = child.wait();
+            let stdout = child.stdout.take().ok_or("failed capturing ffmpeg video pipe")?;
+            streams.push(ExportVideoStream {
+                orig_line: sl.orig_line,
+                f0,
+                f1,
+                next_f: f0,
+                dw,
+                dh,
+                child: Some(child),
+                stdout: Some(stdout),
+                last_img: None,
+            });
         }
     }
-    Ok((frames_map, video_audio))
+    Ok((streams, video_audio))
+}
+
+fn read_frame_videos(
+    streams: &mut [ExportVideoStream],
+    frame_idx: usize,
+) -> Result<HashMap<usize, Arc<RgbaImage>>, String> {
+    let mut map = HashMap::new();
+    for st in streams.iter_mut() {
+        if let Some(img) = st.read_for_frame(frame_idx)? {
+            map.insert(st.orig_line, img);
+        }
+    }
+    Ok(map)
 }
 
 fn read_exact_or_eof(r: &mut impl Read, mut buf: &mut [u8]) -> Result<bool, String> {
@@ -1923,8 +1983,8 @@ pub fn render_timeline_to_file(
     let span_dur = total_frames as f32 / fps as f32;
     let mb_samples = opts.motion_blur.clamp(1, 16) as usize;
 
-    let (predecoded_videos, video_audio) =
-        predecode_export_videos(&tl, base_dir, fps, eff_scale, start_frame, end_frame)?;
+    let (mut video_streams, video_audio) =
+        open_export_video_streams(&tl, base_dir, fps, eff_scale, start_frame, end_frame)?;
     let mut all_audio = tl.audio.clone();
     all_audio.extend(video_audio);
 
@@ -1938,7 +1998,8 @@ pub fn render_timeline_to_file(
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
-        .clamp(1, 12);
+        .clamp(1, 12)
+        .min(total_frames.max(1));
 
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
@@ -1948,7 +2009,7 @@ pub fn render_timeline_to_file(
     }
 
     if is_png_seq {
-        // Pure-Rust PNG sequence export (zero ffmpeg needed!).
+        // Pure-Rust PNG sequence export (persistent workers reuse FontCtx & encode PNG in parallel).
         let base_str = output.to_string_lossy().to_string();
         let pattern = if base_str.contains("%04d") || base_str.contains("{frame}") {
             base_str
@@ -1957,33 +2018,68 @@ pub fn render_timeline_to_file(
             let dir = output.parent().unwrap_or_else(|| Path::new("."));
             dir.join(format!("{stem}_{{frame}}.png")).to_string_lossy().to_string()
         };
-        let chunk = workers;
-        let mut idx = start_frame;
-        while idx < end_frame {
-            let batch_end = (idx + chunk).min(end_frame);
-            let rendered: Vec<Result<(usize, Pixmap), String>> = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(batch_end - idx);
-                for f in idx..batch_end {
-                    let tl_ref = &tl;
-                    let pre_ref = &predecoded_videos;
-                    handles.push(s.spawn(move || {
-                        let mut fc = FontCtx::new();
-                        let pm = render_frame_with_motion_blur(
-                            tl_ref, f, fps, eff_scale, out_w, out_h, mb_samples, base_dir, &mut fc, pre_ref,
-                        )?;
-                        Ok((f, pm))
-                    }));
-                }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            for item in rendered {
-                let (f, pm) = item?;
-                let tag = format!("{:04}", f - start_frame + 1);
-                let fp = pattern.replace("%04d", &tag).replace("{frame}", &tag);
-                render::save_pixmap_with_quality(&pm, Path::new(&fp), opts.quality)?;
+        let tl_ref = &tl;
+        let pattern_ref = &pattern;
+        let fast_png = opts.quality < 95;
+        let err: Result<(), String> = std::thread::scope(|s| {
+            let (tx_done, rx_done) = mpsc::channel::<(usize, Result<(), String>)>();
+            let mut job_txs = Vec::with_capacity(workers);
+            for w in 0..workers {
+                let (jtx, jrx) = mpsc::channel::<(usize, HashMap<usize, Arc<RgbaImage>>)>();
+                job_txs.push(jtx);
+                let tx_d = tx_done.clone();
+                s.spawn(move || {
+                    let mut fc = FontCtx::new();
+                    while let Ok((f, vids)) = jrx.recv() {
+                        let res = render_frame_with_motion_blur(
+                            tl_ref, f, fps, eff_scale, out_w, out_h, mb_samples, base_dir, &mut fc, &vids,
+                        )
+                        .and_then(|pm| {
+                            let tag = format!("{:04}", f - start_frame + 1);
+                            let fp = pattern_ref.replace("%04d", &tag).replace("{frame}", &tag);
+                            let bytes = render::encode_pixmap_png(&pm, fast_png)?;
+                            std::fs::write(&fp, bytes)
+                                .map_err(|e| format!("failed saving '{}': {e}", fp))
+                        });
+                        if tx_d.send((w, res)).is_err() {
+                            break;
+                        }
+                    }
+                });
             }
-            idx = batch_end;
-        }
+            drop(tx_done);
+
+            let mut next_dispatch = start_frame;
+            let mut in_flight = 0usize;
+            for jtx in &job_txs {
+                if next_dispatch < end_frame {
+                    let vids = read_frame_videos(&mut video_streams, next_dispatch)?;
+                    let _ = jtx.send((next_dispatch, vids));
+                    next_dispatch += 1;
+                    in_flight += 1;
+                }
+            }
+            let mut first_err: Option<String> = None;
+            while in_flight > 0 {
+                let Ok((w, res)) = rx_done.recv() else { break };
+                in_flight -= 1;
+                if let Err(e) = res {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    continue;
+                }
+                if first_err.is_none() && next_dispatch < end_frame {
+                    let vids = read_frame_videos(&mut video_streams, next_dispatch)?;
+                    let _ = job_txs[w].send((next_dispatch, vids));
+                    next_dispatch += 1;
+                    in_flight += 1;
+                }
+            }
+            drop(job_txs);
+            if let Some(e) = first_err { Err(e) } else { Ok(()) }
+        });
+        err?;
         return Ok(json!({
             "status": "ok",
             "output": output.display().to_string(),
@@ -2011,34 +2107,84 @@ pub fn render_timeline_to_file(
     )?;
     let mut stdin = child.stdin.take().ok_or("failed opening ffmpeg stdin")?;
 
-    // Render ordered chunks across `workers` threads; stream straight RGBA bytes to ffmpeg stdin.
-    let mut idx = start_frame;
-    while idx < end_frame {
-        let batch_end = (idx + workers).min(end_frame);
-        let batch: Vec<Result<Vec<u8>, String>> = std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(batch_end - idx);
-            for f in idx..batch_end {
-                let tl_ref = &tl;
-                let pre_ref = &predecoded_videos;
-                handles.push(s.spawn(move || {
-                    let mut fc = FontCtx::new();
-                    let pm = render_frame_with_motion_blur(
-                        tl_ref, f, fps, eff_scale, out_w, out_h, mb_samples, base_dir, &mut fc, pre_ref,
-                    )?;
-                    Ok(pixmap_to_straight_rgba(&pm, out_w, out_h))
-                }));
-            }
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        for item in batch {
-            let bytes = item?;
-            stdin
-                .write_all(&bytes)
-                .map_err(|e| format!("failed piping frame to ffmpeg: {e}"))?;
+    // Persistent worker pool: each thread builds ONE warm FontCtx and overlaps rendering with ffmpeg stdin.
+    let tl_ref = &tl;
+    let pipe_res: Result<(), String> = std::thread::scope(|s| {
+        let (tx_done, rx_done) = mpsc::channel::<(usize, usize, Result<Vec<u8>, String>)>();
+        let mut job_txs = Vec::with_capacity(workers);
+        for w in 0..workers {
+            let (jtx, jrx) = mpsc::channel::<(usize, HashMap<usize, Arc<RgbaImage>>)>();
+            job_txs.push(jtx);
+            let tx_d = tx_done.clone();
+            s.spawn(move || {
+                let mut fc = FontCtx::new();
+                while let Ok((f, vids)) = jrx.recv() {
+                    let res = render_frame_with_motion_blur(
+                        tl_ref, f, fps, eff_scale, out_w, out_h, mb_samples, base_dir, &mut fc, &vids,
+                    )
+                    .map(|pm| pixmap_to_straight_rgba(&pm, out_w, out_h));
+                    if tx_d.send((w, f, res)).is_err() {
+                        break;
+                    }
+                }
+            });
         }
-        idx = batch_end;
-    }
+        drop(tx_done);
+
+        let window = (workers * 2).max(2);
+        let mut next_dispatch = start_frame;
+        let mut next_write = start_frame;
+        let mut in_flight = 0usize;
+        let mut parked: Vec<usize> = Vec::new();
+        let mut ready: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+
+        for (w, jtx) in job_txs.iter().enumerate() {
+            if next_dispatch < end_frame {
+                let vids = read_frame_videos(&mut video_streams, next_dispatch)?;
+                let _ = jtx.send((next_dispatch, vids));
+                next_dispatch += 1;
+                in_flight += 1;
+            } else {
+                parked.push(w);
+            }
+        }
+
+        let mut first_err: Option<String> = None;
+        while in_flight > 0 {
+            let Ok((w, f, res)) = rx_done.recv() else { break };
+            in_flight -= 1;
+            match res {
+                Ok(bytes) if first_err.is_none() => {
+                    ready.insert(f, bytes);
+                    while let Some(ordered) = ready.remove(&next_write) {
+                        if let Err(e) = stdin.write_all(&ordered) {
+                            first_err = Some(format!("failed piping frame to ffmpeg: {e}"));
+                            break;
+                        }
+                        next_write += 1;
+                    }
+                }
+                Err(e) if first_err.is_none() => {
+                    first_err = Some(e);
+                }
+                _ => {}
+            }
+            if first_err.is_none() {
+                parked.push(w);
+                while next_dispatch < end_frame && next_dispatch < next_write + window {
+                    let Some(pw) = parked.pop() else { break };
+                    let vids = read_frame_videos(&mut video_streams, next_dispatch)?;
+                    let _ = job_txs[pw].send((next_dispatch, vids));
+                    next_dispatch += 1;
+                    in_flight += 1;
+                }
+            }
+        }
+        drop(job_txs);
+        if let Some(e) = first_err { Err(e) } else { Ok(()) }
+    });
     drop(stdin);
+    pipe_res?;
 
     let out = child
         .wait_with_output()
@@ -2071,7 +2217,7 @@ fn render_frame_with_motion_blur(
     samples: usize,
     base_dir: &Path,
     font_ctx: &mut FontCtx,
-    predecoded: &HashMap<(usize, usize), Arc<RgbaImage>>,
+    predecoded: &HashMap<usize, Arc<RgbaImage>>,
 ) -> Result<Pixmap, String> {
     let base_t = frame_idx as f32 / fps as f32;
     if samples <= 1 {
@@ -2286,7 +2432,7 @@ fn spawn_ffmpeg_encoder(
             cmd.args([
                 "-c:v", "libx264",
                 "-preset", if draft { "ultrafast" } else { "fast" },
-                "-crf", if draft { "24" } else { "18" },
+                "-crf", if draft { "24" } else { "20" },
                 "-pix_fmt", "yuv420p",
                 "-movflags", "+faststart",
             ]);

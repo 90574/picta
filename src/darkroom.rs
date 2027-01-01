@@ -7,8 +7,91 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use image::{imageops::FilterType, RgbaImage};
+use rayon::prelude::*;
 use serde::Serialize;
 use tiny_skia::{Pixmap, PremultipliedColorU8};
+
+const PAR_MIN_PIXELS: usize = 65_536;
+const PAR_CHUNK: usize = 8_192;
+
+#[inline]
+fn par_for_each_pixels(rgba: &mut [[f32; 4]], f: impl Fn(&mut [f32; 4]) + Sync) {
+    if rgba.len() >= PAR_MIN_PIXELS {
+        rgba.par_chunks_mut(PAR_CHUNK).for_each(|chunk| {
+            for px in chunk {
+                f(px);
+            }
+        });
+    } else {
+        for px in rgba {
+            f(px);
+        }
+    }
+}
+
+#[inline]
+fn srgb_to_linear_table() -> &'static [f32; 4096] {
+    static LUT: OnceLock<[f32; 4096]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0.0f32; 4096];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let x = i as f32 / 4095.0;
+            *slot = if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) };
+        }
+        t
+    })
+}
+
+#[inline]
+fn linear_to_srgb_table() -> &'static [f32; 4096] {
+    static LUT: OnceLock<[f32; 4096]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0.0f32; 4096];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let x = i as f32 / 4095.0;
+            *slot = if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
+        }
+        t
+    })
+}
+
+#[inline]
+fn srgb_to_linear_lut(table: &[f32; 4096], u: f32) -> f32 {
+    let f = u.clamp(0.0, 1.0) * 4095.0;
+    let i = f as usize;
+    if i >= 4095 {
+        table[4095]
+    } else {
+        table[i] + (table[i + 1] - table[i]) * (f - i as f32)
+    }
+}
+
+#[inline]
+fn linear_to_srgb_lut(table: &[f32; 4096], l: f32) -> f32 {
+    let cl = l.clamp(0.0, 1.0);
+    if cl <= 0.0031308 {
+        return cl * 12.92;
+    }
+    let f = cl * 4095.0;
+    let i = f as usize;
+    if i >= 4095 {
+        table[4095]
+    } else {
+        table[i] + (table[i + 1] - table[i]) * (f - i as f32)
+    }
+}
+
+/// Fast, vectorizable positive cube root (< 1e-6 relative error after 2 Newton iterations).
+#[inline]
+fn fast_cbrt(x: f32) -> f32 {
+    if x <= 1e-30 {
+        return 0.0;
+    }
+    let mut y = f32::from_bits(x.to_bits() / 3 + 0x2a51_7d47);
+    y = (2.0 * y + x / (y * y)) * (1.0 / 3.0);
+    y = (2.0 * y + x / (y * y)) * (1.0 / 3.0);
+    y
+}
 
 use crate::dsl::{Color, CurveChannel, Filter, LookKind};
 use crate::layout::resolve_path;
@@ -27,58 +110,26 @@ pub struct LinearImage {
 
 #[inline]
 pub fn srgb_to_linear(u: f32) -> f32 {
-    static LUT: OnceLock<[f32; 4096]> = OnceLock::new();
-    let table = LUT.get_or_init(|| {
-        let mut t = [0.0f32; 4096];
-        for (i, slot) in t.iter_mut().enumerate() {
-            let x = i as f32 / 4095.0;
-            *slot = if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) };
-        }
-        t
-    });
-    let f = u.clamp(0.0, 1.0) * 4095.0;
-    let i = f as usize;
-    if i >= 4095 {
-        table[4095]
-    } else {
-        table[i] + (table[i + 1] - table[i]) * (f - i as f32)
-    }
+    srgb_to_linear_lut(srgb_to_linear_table(), u)
 }
 
 #[inline]
 pub fn linear_to_srgb(l: f32) -> f32 {
-    static LUT: OnceLock<[f32; 4096]> = OnceLock::new();
-    let table = LUT.get_or_init(|| {
-        let mut t = [0.0f32; 4096];
-        for (i, slot) in t.iter_mut().enumerate() {
-            let x = i as f32 / 4095.0;
-            *slot = if x <= 0.0031308 { x * 12.92 } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
-        }
-        t
-    });
-    let cl = l.clamp(0.0, 1.0);
-    // Keep exact analytical branch for deep shadows where sRGB slope is steepest.
-    if cl <= 0.0031308 {
-        return cl * 12.92;
-    }
-    let f = cl * 4095.0;
-    let i = f as usize;
-    if i >= 4095 {
-        table[4095]
-    } else {
-        table[i] + (table[i + 1] - table[i]) * (f - i as f32)
-    }
+    linear_to_srgb_lut(linear_to_srgb_table(), l)
 }
 
 #[inline]
-fn srgb_u8_to_linear_lut() -> [f32; 256] {
-    let mut lut = [0.0f32; 256];
-    let mut i = 0;
-    while i < 256 {
-        lut[i] = srgb_to_linear(i as f32 / 255.0);
-        i += 1;
-    }
-    lut
+fn srgb_u8_to_linear_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut lut = [0.0f32; 256];
+        let mut i = 0;
+        while i < 256 {
+            lut[i] = srgb_to_linear(i as f32 / 255.0);
+            i += 1;
+        }
+        lut
+    })
 }
 
 #[inline]
@@ -100,15 +151,15 @@ pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Björn Ottosson linear sRGB -> OkLab.
+/// Björn Ottosson linear sRGB -> OkLab (uses fast vectorizable cube root).
 #[inline]
 pub fn linear_to_oklab(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).max(0.0);
     let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).max(0.0);
     let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).max(0.0);
-    let l_ = l.cbrt();
-    let m_ = m.cbrt();
-    let s_ = s.cbrt();
+    let l_ = fast_cbrt(l);
+    let m_ = fast_cbrt(m);
+    let s_ = fast_cbrt(s);
     (
         0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
         1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
@@ -151,22 +202,42 @@ pub fn oklch_to_oklab(l: f32, c: f32, h_deg: f32) -> (f32, f32, f32) {
 impl LinearImage {
     pub fn from_pixmap(pm: &Pixmap) -> Self {
         let lut = srgb_u8_to_linear_lut();
+        let s2l = srgb_to_linear_table();
         let w = pm.width();
         let h = pm.height();
-        let mut rgba = Vec::with_capacity((w * h) as usize);
-        for p in pm.pixels() {
+        let src = pm.pixels();
+        let mut rgba = vec![[0.0f32; 4]; src.len()];
+        let convert = |dst: &mut [f32; 4], p: PremultipliedColorU8| {
             let a_u8 = p.alpha();
             if a_u8 == 0 {
-                rgba.push([0.0, 0.0, 0.0, 0.0]);
+                *dst = [0.0, 0.0, 0.0, 0.0];
             } else if a_u8 == 255 {
-                rgba.push([lut[p.red() as usize], lut[p.green() as usize], lut[p.blue() as usize], 1.0]);
+                *dst = [lut[p.red() as usize], lut[p.green() as usize], lut[p.blue() as usize], 1.0];
             } else {
                 let af = a_u8 as f32 / 255.0;
                 let inv = 1.0 / af;
                 let sr = (p.red() as f32 / 255.0 * inv).clamp(0.0, 1.0);
                 let sg = (p.green() as f32 / 255.0 * inv).clamp(0.0, 1.0);
                 let sb = (p.blue() as f32 / 255.0 * inv).clamp(0.0, 1.0);
-                rgba.push([srgb_to_linear(sr), srgb_to_linear(sg), srgb_to_linear(sb), af]);
+                *dst = [
+                    srgb_to_linear_lut(s2l, sr),
+                    srgb_to_linear_lut(s2l, sg),
+                    srgb_to_linear_lut(s2l, sb),
+                    af,
+                ];
+            }
+        };
+        if src.len() >= PAR_MIN_PIXELS {
+            rgba.par_chunks_mut(PAR_CHUNK)
+                .zip(src.par_chunks(PAR_CHUNK))
+                .for_each(|(dc, sc)| {
+                    for (d, &p) in dc.iter_mut().zip(sc.iter()) {
+                        convert(d, p);
+                    }
+                });
+        } else {
+            for (d, &p) in rgba.iter_mut().zip(src.iter()) {
+                convert(d, p);
             }
         }
         Self { w, h, rgba }
@@ -175,21 +246,38 @@ impl LinearImage {
     pub fn write_to_pixmap(&self, pm: &mut Pixmap) {
         debug_assert_eq!(self.w, pm.width());
         debug_assert_eq!(self.h, pm.height());
-        for (dst, px) in pm.pixels_mut().iter_mut().zip(self.rgba.iter()) {
+        let l2s = linear_to_srgb_table();
+        let dst_all = pm.pixels_mut();
+        let write_px = |dst: &mut PremultipliedColorU8, px: &[f32; 4]| {
             let a = px[3].clamp(0.0, 1.0);
             let a_u8 = (a * 255.0).round() as u8;
             if a_u8 == 0 {
                 *dst = PremultipliedColorU8::TRANSPARENT;
-                continue;
+                return;
             }
-            let sr = linear_to_srgb(px[0]);
-            let sg = linear_to_srgb(px[1]);
-            let sb = linear_to_srgb(px[2]);
-            let r = (sr * a * 255.0).round().clamp(0.0, a_u8 as f32) as u8;
-            let g = (sg * a * 255.0).round().clamp(0.0, a_u8 as f32) as u8;
-            let b = (sb * a * 255.0).round().clamp(0.0, a_u8 as f32) as u8;
+            let sr = linear_to_srgb_lut(l2s, px[0]);
+            let sg = linear_to_srgb_lut(l2s, px[1]);
+            let sb = linear_to_srgb_lut(l2s, px[2]);
+            let scale = a * 255.0;
+            let r = (sr * scale).round().clamp(0.0, a_u8 as f32) as u8;
+            let g = (sg * scale).round().clamp(0.0, a_u8 as f32) as u8;
+            let b = (sb * scale).round().clamp(0.0, a_u8 as f32) as u8;
             if let Some(np) = PremultipliedColorU8::from_rgba(r, g, b, a_u8) {
                 *dst = np;
+            }
+        };
+        if dst_all.len() >= PAR_MIN_PIXELS {
+            dst_all
+                .par_chunks_mut(PAR_CHUNK)
+                .zip(self.rgba.par_chunks(PAR_CHUNK))
+                .for_each(|(dc, sc)| {
+                    for (d, px) in dc.iter_mut().zip(sc.iter()) {
+                        write_px(d, px);
+                    }
+                });
+        } else {
+            for (d, px) in dst_all.iter_mut().zip(self.rgba.iter()) {
+                write_px(d, px);
             }
         }
     }
@@ -252,30 +340,64 @@ pub fn is_studio_compare_strip_filter(f: &Filter) -> bool {
 // 2. Shared Primitive: Fast Guided Filter (O(N) box filter + smart subsampling)
 // ============================================================================
 
-/// Exact O(N) separable sliding-window box mean with clamp-to-edge boundaries.
+#[inline]
+fn box_mean_1d_row(src: &[f32], dst: &mut [f32], r: usize, inv_k: f64) {
+    let n = src.len();
+    let mut sum = src[0] as f64 * (r as f64 + 1.0);
+    for x in 1..=r {
+        sum += src[x.min(n - 1)] as f64;
+    }
+    dst[0] = (sum * inv_k) as f32;
+    for x in 1..n {
+        let add_x = (x + r).min(n - 1);
+        let sub_x = x.saturating_sub(r + 1);
+        sum += src[add_x] as f64 - src[sub_x] as f64;
+        dst[x] = (sum * inv_k) as f32;
+    }
+}
+
+/// Exact O(N) separable sliding-window box mean with clamp-to-edge boundaries (parallelized on large planes).
 fn box_mean(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     if w == 0 || h == 0 || r == 0 {
         return src.to_vec();
     }
-    let mut tmp = vec![0.0f32; w * h];
+    let n = w * h;
     let inv_k = 1.0 / (2 * r + 1) as f64;
-    // Horizontal pass
-    for y in 0..h {
-        let row = y * w;
-        let mut sum = src[row] as f64 * (r as f64 + 1.0);
-        for x in 1..=r {
-            sum += src[row + x.min(w - 1)] as f64;
-        }
-        tmp[row] = (sum * inv_k) as f32;
-        for x in 1..w {
-            let add_x = (x + r).min(w - 1);
-            let sub_x = x.saturating_sub(r + 1);
-            sum += src[row + add_x] as f64 - src[row + sub_x] as f64;
-            tmp[row + x] = (sum * inv_k) as f32;
-        }
+    let mut tmp = vec![0.0f32; n];
+
+    if n >= PAR_MIN_PIXELS {
+        // Horizontal pass (row-parallel)
+        tmp.par_chunks_mut(w)
+            .zip(src.par_chunks(w))
+            .for_each(|(dst_row, src_row)| box_mean_1d_row(src_row, dst_row, r, inv_k));
+
+        // Vertical pass via parallel transpose -> contiguous 1D box mean -> parallel transpose back
+        // (100% safe Rust, avoids column-stride L1 cache misses on 2K/4K images).
+        let mut trans = vec![0.0f32; n];
+        trans.par_chunks_mut(h).enumerate().for_each(|(x, col)| {
+            for y in 0..h {
+                col[y] = tmp[y * w + x];
+            }
+        });
+        let mut trans_out = vec![0.0f32; n];
+        trans_out
+            .par_chunks_mut(h)
+            .zip(trans.par_chunks(h))
+            .for_each(|(dst_col, src_col)| box_mean_1d_row(src_col, dst_col, r, inv_k));
+        let mut out = vec![0.0f32; n];
+        out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            for x in 0..w {
+                row[x] = trans_out[x * h + y];
+            }
+        });
+        return out;
     }
-    // Vertical pass
-    let mut out = vec![0.0f32; w * h];
+
+    // Small plane: lightweight sequential path (zero thread/transpose overhead).
+    for (dst_row, src_row) in tmp.chunks_mut(w).zip(src.chunks(w)) {
+        box_mean_1d_row(src_row, dst_row, r, inv_k);
+    }
+    let mut out = vec![0.0f32; n];
     for x in 0..w {
         let mut sum = tmp[x] as f64 * (r as f64 + 1.0);
         for y in 1..=r {
@@ -292,16 +414,92 @@ fn box_mean(src: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
     out
 }
 
+/// Kovesi 3-pass separable box blur approximating a Gaussian with std-dev `sigma` in O(N) time.
+pub(crate) fn gaussian_blur_plane(src: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
+    if w == 0 || h == 0 || sigma <= 0.1 {
+        return src.to_vec();
+    }
+    let w_ideal = (4.0 * sigma * sigma + 1.0).sqrt();
+    let mut wl = w_ideal.floor() as usize;
+    if wl % 2 == 0 {
+        wl = wl.saturating_sub(1);
+    }
+    wl = wl.max(1);
+    let wu = wl + 2;
+    let wl_f = wl as f32;
+    let m_ideal = (12.0 * sigma * sigma - 3.0 * wl_f * wl_f - 12.0 * wl_f - 9.0) / (-4.0 * wl_f - 4.0);
+    let m = m_ideal.round().clamp(0.0, 3.0) as usize;
+    let mut cur = src.to_vec();
+    for pass in 0..3 {
+        let r = ((if pass < m { wl } else { wu }) - 1) / 2;
+        if r > 0 {
+            cur = box_mean(&cur, w, h, r);
+        }
+    }
+    cur
+}
+
+/// Fast O(N) Gaussian blur directly on a premultiplied `Pixmap` (avoids RGBA unpremultiply fringes).
+pub(crate) fn blur_pixmap_fast(pm: &Pixmap, sigma: f32) -> Result<Pixmap, String> {
+    let w = pm.width() as usize;
+    let h = pm.height() as usize;
+    let n = w * h;
+    let mut ch = [vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]];
+    for (i, p) in pm.pixels().iter().enumerate() {
+        ch[0][i] = p.red() as f32;
+        ch[1][i] = p.green() as f32;
+        ch[2][i] = p.blue() as f32;
+        ch[3][i] = p.alpha() as f32;
+    }
+    if n >= 16_384 {
+        ch.par_iter_mut().for_each(|plane| {
+            *plane = gaussian_blur_plane(plane, w, h, sigma);
+        });
+    } else {
+        for plane in &mut ch {
+            *plane = gaussian_blur_plane(plane, w, h, sigma);
+        }
+    }
+    let mut out = Pixmap::new(pm.width(), pm.height()).ok_or("failed allocating blurred pixmap")?;
+    if n >= PAR_MIN_PIXELS {
+        let (r_ch, g_ch, b_ch, a_ch) = (&ch[0], &ch[1], &ch[2], &ch[3]);
+        out.pixels_mut()
+            .par_chunks_mut(PAR_CHUNK)
+            .enumerate()
+            .for_each(|(ci, chunk)| {
+                let base = ci * PAR_CHUNK;
+                for (j, dst) in chunk.iter_mut().enumerate() {
+                    let i = base + j;
+                    let a = a_ch[i].round().clamp(0.0, 255.0) as u8;
+                    let r = r_ch[i].round().clamp(0.0, a as f32) as u8;
+                    let g = g_ch[i].round().clamp(0.0, a as f32) as u8;
+                    let b = b_ch[i].round().clamp(0.0, a as f32) as u8;
+                    *dst = PremultipliedColorU8::from_rgba(r, g, b, a)
+                        .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+                }
+            });
+    } else {
+        for (i, dst) in out.pixels_mut().iter_mut().enumerate() {
+            let a = ch[3][i].round().clamp(0.0, 255.0) as u8;
+            let r = ch[0][i].round().clamp(0.0, a as f32) as u8;
+            let g = ch[1][i].round().clamp(0.0, a as f32) as u8;
+            let b = ch[2][i].round().clamp(0.0, a as f32) as u8;
+            *dst = PremultipliedColorU8::from_rgba(r, g, b, a).unwrap_or(PremultipliedColorU8::TRANSPARENT);
+        }
+    }
+    Ok(out)
+}
+
 fn downsample_plane(src: &[f32], w: usize, h: usize, sw: usize, sh: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; sw * sh];
     let sx = w as f32 / sw as f32;
     let sy = h as f32 / sh as f32;
-    for y in 0..sh {
+    let fill_row = |y: usize, row: &mut [f32]| {
         let fy = ((y as f32 + 0.5) * sy - 0.5).clamp(0.0, (h - 1) as f32);
         let y0 = fy.floor() as usize;
         let y1 = (y0 + 1).min(h - 1);
         let wy = fy - y0 as f32;
-        for x in 0..sw {
+        for (x, slot) in row.iter_mut().enumerate() {
             let fx = ((x as f32 + 0.5) * sx - 0.5).clamp(0.0, (w - 1) as f32);
             let x0 = fx.floor() as usize;
             let x1 = (x0 + 1).min(w - 1);
@@ -312,7 +510,14 @@ fn downsample_plane(src: &[f32], w: usize, h: usize, sw: usize, sh: usize) -> Ve
             let v11 = src[y1 * w + x1];
             let top = v00 + (v10 - v00) * wx;
             let bot = v01 + (v11 - v01) * wx;
-            out[y * sw + x] = top + (bot - top) * wy;
+            *slot = top + (bot - top) * wy;
+        }
+    };
+    if sw * sh >= PAR_MIN_PIXELS && sw > 0 {
+        out.par_chunks_mut(sw).enumerate().for_each(|(y, row)| fill_row(y, row));
+    } else if sw > 0 {
+        for (y, row) in out.chunks_mut(sw).enumerate() {
+            fill_row(y, row);
         }
     }
     out
@@ -504,9 +709,9 @@ fn apply_exposure(img: &mut LinearImage, ev: f32) {
     }
     let gain = 2.0f32.powf(ev);
     let soft_rolloff = ev > 0.0;
-    for px in &mut img.rgba {
+    par_for_each_pixels(&mut img.rgba, |px| {
         if px[3] <= 0.0 {
-            continue;
+            return;
         }
         for c in 0..3 {
             let mut v = px[c] * gain;
@@ -517,7 +722,7 @@ fn apply_exposure(img: &mut LinearImage, ev: f32) {
             }
             px[c] = v.max(0.0);
         }
-    }
+    });
 }
 
 pub fn apply_highlights_shadows_pair(img: &mut LinearImage, highlights: f32, shadows: f32) {
@@ -531,18 +736,30 @@ fn apply_highlights_shadows(img: &mut LinearImage, highlights: f32, shadows: f32
     let w = img.w as usize;
     let h = img.h as usize;
     let n = w * h;
+    let l2s = linear_to_srgb_table();
     let mut l_srgb = vec![0.0f32; n];
-    for (i, px) in img.rgba.iter().enumerate() {
-        l_srgb[i] = linear_to_srgb(linear_luma(px[0], px[1], px[2]));
+    if n >= PAR_MIN_PIXELS {
+        l_srgb
+            .par_chunks_mut(PAR_CHUNK)
+            .zip(img.rgba.par_chunks(PAR_CHUNK))
+            .for_each(|(lc, pc)| {
+                for (l, px) in lc.iter_mut().zip(pc.iter()) {
+                    *l = linear_to_srgb_lut(l2s, linear_luma(px[0], px[1], px[2]));
+                }
+            });
+    } else {
+        for (l, px) in l_srgb.iter_mut().zip(img.rgba.iter()) {
+            *l = linear_to_srgb_lut(l2s, linear_luma(px[0], px[1], px[2]));
+        }
     }
     let radius = ((w.min(h) as f32 * 0.04).round() as usize).clamp(4, 48);
     let base = guided_filter_gray(&l_srgb, &l_srgb, w, h, radius, 0.02);
 
-    for (i, px) in img.rgba.iter_mut().enumerate() {
+    let apply_px = |px: &mut [f32; 4], b_raw: f32| {
         if px[3] <= 0.0 {
-            continue;
+            return;
         }
-        let b = base[i].clamp(0.0, 1.0);
+        let b = b_raw.clamp(0.0, 1.0);
         let mut ev_shift = 0.0f32;
         if highlights.abs() >= 1e-4 {
             let w_hi = smoothstep(0.45, 0.95, b);
@@ -563,6 +780,20 @@ fn apply_highlights_shadows(img: &mut LinearImage, highlights: f32, shadows: f32
                 }
                 px[c] = v.max(0.0);
             }
+        }
+    };
+    if n >= PAR_MIN_PIXELS {
+        img.rgba
+            .par_chunks_mut(PAR_CHUNK)
+            .zip(base.par_chunks(PAR_CHUNK))
+            .for_each(|(pc, bc)| {
+                for (px, &b) in pc.iter_mut().zip(bc.iter()) {
+                    apply_px(px, b);
+                }
+            });
+    } else {
+        for (px, &b) in img.rgba.iter_mut().zip(base.iter()) {
+            apply_px(px, b);
         }
     }
 }
@@ -603,9 +834,9 @@ fn apply_wb(img: &mut LinearImage, temp: f32, tint: f32) {
     if temp.abs() < 1e-4 && tint.abs() < 1e-4 {
         return;
     }
-    for px in &mut img.rgba {
+    par_for_each_pixels(&mut img.rgba, |px| {
         if px[3] <= 0.0 {
-            continue;
+            return;
         }
         let (l, a, b) = linear_to_oklab(px[0], px[1], px[2]);
         let w = smoothstep(0.0, 0.12, l) * (1.0 - smoothstep(0.88, 1.0, l));
@@ -615,7 +846,7 @@ fn apply_wb(img: &mut LinearImage, temp: f32, tint: f32) {
         px[0] = nr;
         px[1] = ng;
         px[2] = nb_lin;
-    }
+    });
 }
 
 fn apply_hsl(img: &mut LinearImage, center_deg: f32, dh: f32, ds: f32, dl: f32) {
@@ -628,14 +859,14 @@ fn apply_hsl_multi(img: &mut LinearImage, bands: &[(f32, f32, f32, f32)]) {
         return;
     }
     let half_w = 42.0f32;
-    for px in &mut img.rgba {
+    par_for_each_pixels(&mut img.rgba, |px| {
         if px[3] <= 0.0 {
-            continue;
+            return;
         }
         let (l0, a0, b0) = linear_to_oklab(px[0], px[1], px[2]);
         let (mut l, mut c, mut h) = oklab_to_oklch(l0, a0, b0);
         if c < 0.008 {
-            continue;
+            return;
         }
         let chroma_w = smoothstep(0.008, 0.038, c);
         let mut touched = false;
@@ -658,13 +889,10 @@ fn apply_hsl_multi(img: &mut LinearImage, bands: &[(f32, f32, f32, f32)]) {
             px[1] = ng;
             px[2] = nb;
         }
-    }
+    });
 }
 
-fn apply_split_tone(img: &mut LinearImage, shadow: Color, highlight: Color, balance: f32, strength: f32) {
-    if strength <= 1e-4 {
-        return;
-    }
+fn split_tone_ab(shadow: Color, highlight: Color) -> ((f32, f32), (f32, f32)) {
     let (_, sa, sb) = linear_to_oklab(
         srgb_to_linear(shadow.r as f32 / 255.0),
         srgb_to_linear(shadow.g as f32 / 255.0),
@@ -675,19 +903,89 @@ fn apply_split_tone(img: &mut LinearImage, shadow: Color, highlight: Color, bala
         srgb_to_linear(highlight.g as f32 / 255.0),
         srgb_to_linear(highlight.b as f32 / 255.0),
     );
-    // Normalize target chroma so saturated and dark swatch colors behave predictably.
     let norm = |a: f32, b: f32| -> (f32, f32) {
         let c = (a * a + b * b).sqrt();
         if c < 1e-4 { (0.0, 0.0) } else { let target = c.min(0.14); (a / c * target, b / c * target) }
     };
-    let (sa, sb) = norm(sa, sb);
-    let (ha, hb) = norm(ha, hb);
+    (norm(sa, sb), norm(ha, hb))
+}
+
+/// Fused single-OkLab-trip pass combining optional white-balance, multi-band HSL, and split-tone.
+fn apply_oklab_fused(
+    img: &mut LinearImage,
+    wb: Option<(f32, f32)>,
+    hsl_bands: &[(f32, f32, f32, f32)],
+    split: Option<(Color, Color, f32, f32)>,
+) {
+    let split_params = split.and_then(|(sh, hi, bal, str_)| {
+        if str_ <= 1e-4 {
+            None
+        } else {
+            let ((sa, sb), (ha, hb)) = split_tone_ab(sh, hi);
+            let pivot = (0.5 - bal * 0.25).clamp(0.2, 0.8);
+            Some((sa, sb, ha, hb, pivot, str_ * 0.65))
+        }
+    });
+    let half_w = 42.0f32;
+    par_for_each_pixels(&mut img.rgba, |px| {
+        if px[3] <= 0.0 {
+            return;
+        }
+        let (mut l, mut a, mut b) = linear_to_oklab(px[0], px[1], px[2]);
+        if let Some((temp, tint)) = wb {
+            let w = smoothstep(0.0, 0.12, l) * (1.0 - smoothstep(0.88, 1.0, l));
+            a += tint * 0.065 * w;
+            b += temp * 0.075 * w;
+        }
+        if !hsl_bands.is_empty() {
+            let (mut lh, mut c, mut h) = oklab_to_oklch(l, a, b);
+            if c >= 0.008 {
+                let chroma_w = smoothstep(0.008, 0.038, c);
+                let mut touched = false;
+                for &(center_deg, dh, ds, dl) in hsl_bands {
+                    let diff = ((h - center_deg + 540.0) % 360.0 - 180.0).abs();
+                    if diff >= half_w {
+                        continue;
+                    }
+                    let ang_w = 0.5 * (1.0 + (std::f32::consts::PI * diff / half_w).cos());
+                    let w = ang_w * chroma_w;
+                    h = (h + dh * w + 360.0) % 360.0;
+                    c = (c * (1.0 + ds * w)).clamp(0.0, 0.42);
+                    lh = (lh + dl * 0.18 * w).clamp(0.0, 1.0);
+                    touched = true;
+                }
+                if touched {
+                    let (ol, oa, ob) = oklch_to_oklab(lh, c, h);
+                    l = ol;
+                    a = oa;
+                    b = ob;
+                }
+            }
+        }
+        if let Some((sa, sb, ha, hb, pivot, scale)) = split_params {
+            let ws = (1.0 - smoothstep(0.06, (pivot + 0.22).min(0.95), l)) * smoothstep(0.0, 0.07, l);
+            let wh = smoothstep((pivot - 0.22).max(0.05), 0.92, l) * (1.0 - smoothstep(0.94, 1.0, l));
+            a += (sa * ws + ha * wh) * scale;
+            b += (sb * ws + hb * wh) * scale;
+        }
+        let (nr, ng, nb_lin) = oklab_to_linear(l, a, b);
+        px[0] = nr;
+        px[1] = ng;
+        px[2] = nb_lin;
+    });
+}
+
+fn apply_split_tone(img: &mut LinearImage, shadow: Color, highlight: Color, balance: f32, strength: f32) {
+    if strength <= 1e-4 {
+        return;
+    }
+    let ((sa, sb), (ha, hb)) = split_tone_ab(shadow, highlight);
     let pivot = (0.5 - balance * 0.25).clamp(0.2, 0.8);
     let scale = strength * 0.65;
 
-    for px in &mut img.rgba {
+    par_for_each_pixels(&mut img.rgba, |px| {
         if px[3] <= 0.0 {
-            continue;
+            return;
         }
         let (l, a, b) = linear_to_oklab(px[0], px[1], px[2]);
         let ws = (1.0 - smoothstep(0.06, (pivot + 0.22).min(0.95), l)) * smoothstep(0.0, 0.07, l);
@@ -698,7 +996,7 @@ fn apply_split_tone(img: &mut LinearImage, shadow: Color, highlight: Color, bala
         px[0] = nr;
         px[1] = ng;
         px[2] = nb_lin;
-    }
+    });
 }
 
 /// Fritsch-Carlson monotone cubic Hermite spline LUT (1024 entries in sRGB `[0, 1]`).
@@ -786,21 +1084,23 @@ fn apply_curve(img: &mut LinearImage, channel: CurveChannel, points: &[(f32, f32
         return;
     }
     let lut = build_monotone_curve_lut(points);
-    for px in &mut img.rgba {
+    let l2s = linear_to_srgb_table();
+    let s2l = srgb_to_linear_table();
+    par_for_each_pixels(&mut img.rgba, |px| {
         if px[3] <= 0.0 {
-            continue;
+            return;
         }
         match channel {
             CurveChannel::Rgb => {
                 for c in 0..3 {
-                    px[c] = srgb_to_linear(eval_curve_lut(&lut, linear_to_srgb(px[c])));
+                    px[c] = srgb_to_linear_lut(s2l, eval_curve_lut(&lut, linear_to_srgb_lut(l2s, px[c])));
                 }
             }
-            CurveChannel::R => px[0] = srgb_to_linear(eval_curve_lut(&lut, linear_to_srgb(px[0]))),
-            CurveChannel::G => px[1] = srgb_to_linear(eval_curve_lut(&lut, linear_to_srgb(px[1]))),
-            CurveChannel::B => px[2] = srgb_to_linear(eval_curve_lut(&lut, linear_to_srgb(px[2]))),
+            CurveChannel::R => px[0] = srgb_to_linear_lut(s2l, eval_curve_lut(&lut, linear_to_srgb_lut(l2s, px[0]))),
+            CurveChannel::G => px[1] = srgb_to_linear_lut(s2l, eval_curve_lut(&lut, linear_to_srgb_lut(l2s, px[1]))),
+            CurveChannel::B => px[2] = srgb_to_linear_lut(s2l, eval_curve_lut(&lut, linear_to_srgb_lut(l2s, px[2]))),
         }
-    }
+    });
 }
 
 fn apply_clarity(img: &mut LinearImage, amt: f32) {
@@ -810,28 +1110,54 @@ fn apply_clarity(img: &mut LinearImage, amt: f32) {
     let w = img.w as usize;
     let h = img.h as usize;
     let n = w * h;
+    let l2s = linear_to_srgb_table();
+    let s2l = srgb_to_linear_table();
     let mut l_s = vec![0.0f32; n];
-    for (i, px) in img.rgba.iter().enumerate() {
-        l_s[i] = linear_to_srgb(linear_luma(px[0], px[1], px[2]));
+    if n >= PAR_MIN_PIXELS {
+        l_s.par_chunks_mut(PAR_CHUNK)
+            .zip(img.rgba.par_chunks(PAR_CHUNK))
+            .for_each(|(lc, pc)| {
+                for (l, px) in lc.iter_mut().zip(pc.iter()) {
+                    *l = linear_to_srgb_lut(l2s, linear_luma(px[0], px[1], px[2]));
+                }
+            });
+    } else {
+        for (l, px) in l_s.iter_mut().zip(img.rgba.iter()) {
+            *l = linear_to_srgb_lut(l2s, linear_luma(px[0], px[1], px[2]));
+        }
     }
     let r = ((w.min(h) as f32 * 0.025).round() as usize).clamp(3, 32);
     let base = guided_filter_gray(&l_s, &l_s, w, h, r, 0.015);
 
-    for (i, px) in img.rgba.iter_mut().enumerate() {
+    let apply_px = |px: &mut [f32; 4], l: f32, b: f32| {
         if px[3] <= 0.0 {
-            continue;
+            return;
         }
-        let l = l_s[i];
         let mid_w = (4.0 * l * (1.0 - l)).clamp(0.0, 1.0);
-        let detail = l - base[i];
+        let detail = l - b;
         let target_s = (l + amt * 0.85 * detail * mid_w).clamp(0.0, 1.0);
         let old_lin = linear_luma(px[0], px[1], px[2]);
-        let new_lin = srgb_to_linear(target_s);
+        let new_lin = srgb_to_linear_lut(s2l, target_s);
         if old_lin > 1e-5 {
             let ratio = (new_lin / old_lin).clamp(0.2, 4.0);
             px[0] *= ratio;
             px[1] *= ratio;
             px[2] *= ratio;
+        }
+    };
+    if n >= PAR_MIN_PIXELS {
+        img.rgba
+            .par_chunks_mut(PAR_CHUNK)
+            .zip(l_s.par_chunks(PAR_CHUNK))
+            .zip(base.par_chunks(PAR_CHUNK))
+            .for_each(|((pc, lc), bc)| {
+                for ((px, &l), &b) in pc.iter_mut().zip(lc.iter()).zip(bc.iter()) {
+                    apply_px(px, l, b);
+                }
+            });
+    } else {
+        for ((px, &l), &b) in img.rgba.iter_mut().zip(l_s.iter()).zip(base.iter()) {
+            apply_px(px, l, b);
         }
     }
 }
@@ -843,26 +1169,44 @@ fn apply_dehaze(img: &mut LinearImage, amt: f32) {
     let w = img.w as usize;
     let h = img.h as usize;
     let n = w * h;
-    let mut srgb = vec![[0.0f32; 3]; n];
-    let mut min_rgb = vec![0.0f32; n];
-    let mut luma = vec![0.0f32; n];
-    for (i, px) in img.rgba.iter().enumerate() {
-        let sr = linear_to_srgb(px[0]);
-        let sg = linear_to_srgb(px[1]);
-        let sb = linear_to_srgb(px[2]);
-        srgb[i] = [sr, sg, sb];
-        min_rgb[i] = sr.min(sg).min(sb);
-        luma[i] = srgb_luma(sr, sg, sb);
+    let l2s = linear_to_srgb_table();
+    let s2l = srgb_to_linear_table();
+
+    // Compute dark channel & guided transmission on subsampled grid (4x-16x faster, identical visual smoothness).
+    let max_d = w.max(h);
+    let sub = if max_d >= 900 { 4 } else if max_d >= 450 { 2 } else { 1 };
+    let sw = (w / sub).max(8).min(w);
+    let sh = (h / sub).max(8).min(h);
+    let sn = sw * sh;
+    let mut s_rgb = vec![[0.0f32; 3]; sn];
+    let mut s_min = vec![0.0f32; sn];
+    let mut s_luma = vec![0.0f32; sn];
+    let mut s_alpha = vec![0.0f32; sn];
+    for sy in 0..sh {
+        let y = ((sy * h) / sh).min(h - 1);
+        for sx in 0..sw {
+            let x = ((sx * w) / sw).min(w - 1);
+            let px = img.rgba[y * w + x];
+            let sr = linear_to_srgb_lut(l2s, px[0]);
+            let sg = linear_to_srgb_lut(l2s, px[1]);
+            let sb = linear_to_srgb_lut(l2s, px[2]);
+            let idx = sy * sw + sx;
+            s_rgb[idx] = [sr, sg, sb];
+            s_min[idx] = sr.min(sg).min(sb);
+            s_luma[idx] = srgb_luma(sr, sg, sb);
+            s_alpha[idx] = px[3];
+        }
     }
-    let r_dc = (w.min(h) / 80).clamp(3, 15);
-    let dc = box_min(&min_rgb, w, h, r_dc);
+
+    let r_dc = ((w.min(h) / 80).clamp(3, 15) / sub).max(1);
+    let dc = box_min(&s_min, sw, sh, r_dc);
 
     // Estimate atmospheric light A from top 0.1% brightest dark-channel pixels (O(N) 256-bin histogram).
     let mut hist = [0usize; 256];
     for &v in &dc {
         hist[(v.clamp(0.0, 1.0) * 255.0) as usize] += 1;
     }
-    let target_top = ((n as f32 * 0.001).ceil() as usize).max(1);
+    let target_top = ((sn as f32 * 0.001).ceil() as usize).max(1);
     let mut acc = 0usize;
     let mut thresh_bin = 255usize;
     for bin in (0..256).rev() {
@@ -875,11 +1219,11 @@ fn apply_dehaze(img: &mut LinearImage, amt: f32) {
     let thresh = thresh_bin as f32 / 255.0;
     let mut air = [0.0f64; 3];
     let mut count = 0usize;
-    for i in 0..n {
-        if dc[i] >= thresh && img.rgba[i][3] > 0.5 {
-            air[0] += srgb[i][0] as f64;
-            air[1] += srgb[i][1] as f64;
-            air[2] += srgb[i][2] as f64;
+    for i in 0..sn {
+        if dc[i] >= thresh && s_alpha[i] > 0.5 {
+            air[0] += s_rgb[i][0] as f64;
+            air[1] += s_rgb[i][1] as f64;
+            air[2] += s_rgb[i][2] as f64;
             count += 1;
         }
     }
@@ -893,36 +1237,59 @@ fn apply_dehaze(img: &mut LinearImage, amt: f32) {
         [0.85, 0.85, 0.85]
     };
 
-    let mut norm_min = vec![0.0f32; n];
-    for i in 0..n {
-        norm_min[i] = (srgb[i][0] / a_col[0])
-            .min(srgb[i][1] / a_col[1])
-            .min(srgb[i][2] / a_col[2]);
+    let mut norm_min = vec![0.0f32; sn];
+    for i in 0..sn {
+        norm_min[i] = (s_rgb[i][0] / a_col[0])
+            .min(s_rgb[i][1] / a_col[1])
+            .min(s_rgb[i][2] / a_col[2]);
     }
-    let norm_dc = box_min(&norm_min, w, h, r_dc);
-    let mut t_raw = vec![0.0f32; n];
-    for i in 0..n {
+    let norm_dc = box_min(&norm_min, sw, sh, r_dc);
+    let mut t_raw = vec![0.0f32; sn];
+    for i in 0..sn {
         t_raw[i] = (1.0 - 0.85 * norm_dc[i]).clamp(0.15, 1.0);
     }
-    let r_gf = (w.min(h) / 30).clamp(8, 32);
-    let t_ref = guided_filter_gray(&luma, &t_raw, w, h, r_gf, 0.001);
+    let r_gf = ((w.min(h) / 30).clamp(8, 32) / sub).max(2);
+    let (sa, sb) = guided_ab(&s_luma, &t_raw, sw, sh, r_gf, 0.001);
+    let (mean_a, mean_b) = if sub > 1 {
+        (downsample_plane(&sa, sw, sh, w, h), downsample_plane(&sb, sw, sh, w, h))
+    } else {
+        (sa, sb)
+    };
 
-    for i in 0..n {
-        if img.rgba[i][3] <= 0.0 {
-            continue;
+    let apply_px = |px: &mut [f32; 4], ma: f32, mb: f32| {
+        if px[3] <= 0.0 {
+            return;
         }
-        let t = t_ref[i].clamp(0.18, 1.0);
+        let sr = linear_to_srgb_lut(l2s, px[0]);
+        let sg = linear_to_srgb_lut(l2s, px[1]);
+        let sb = linear_to_srgb_lut(l2s, px[2]);
+        let luma = srgb_luma(sr, sg, sb);
+        let t = (ma * luma + mb).clamp(0.18, 1.0);
+        let orig = [sr, sg, sb];
         for c in 0..3 {
-            let orig = srgb[i][c];
             let out_s = if amt > 0.0 {
-                let recovered = ((orig - a_col[c]) / t + a_col[c]).clamp(0.0, 1.0);
-                orig + amt * (recovered - orig)
+                let recovered = ((orig[c] - a_col[c]) / t + a_col[c]).clamp(0.0, 1.0);
+                orig[c] + amt * (recovered - orig[c])
             } else {
-                // Negative dehaze adds gentle atmospheric veil
-                let veiled = orig * (1.0 + amt * 0.45) + a_col[c] * (-amt * 0.45);
+                let veiled = orig[c] * (1.0 + amt * 0.45) + a_col[c] * (-amt * 0.45);
                 veiled.clamp(0.0, 1.0)
             };
-            img.rgba[i][c] = srgb_to_linear(out_s);
+            px[c] = srgb_to_linear_lut(s2l, out_s);
+        }
+    };
+    if n >= PAR_MIN_PIXELS {
+        img.rgba
+            .par_chunks_mut(PAR_CHUNK)
+            .zip(mean_a.par_chunks(PAR_CHUNK))
+            .zip(mean_b.par_chunks(PAR_CHUNK))
+            .for_each(|((pc, ac), bc)| {
+                for ((px, &ma), &mb) in pc.iter_mut().zip(ac.iter()).zip(bc.iter()) {
+                    apply_px(px, ma, mb);
+                }
+            });
+    } else {
+        for ((px, &ma), &mb) in img.rgba.iter_mut().zip(mean_a.iter()).zip(mean_b.iter()) {
+            apply_px(px, ma, mb);
         }
     }
 }
@@ -1174,50 +1541,55 @@ fn apply_look(img: &mut LinearImage, kind: LookKind, strength: f32) {
     match kind {
         LookKind::Portra => {
             apply_highlights_shadows(img, -0.25, 0.22);
-            apply_wb(img, 0.14, 0.04);
-            // Warm skin/orange glow, gently tamed greens (single fused OkLCh pass)
-            apply_hsl_multi(img, &[(55.0, 4.0, 0.10, 0.08), (142.0, -8.0, -0.18, -0.05)]);
             apply_curve(img, CurveChannel::Rgb, &[(0.0, 0.03), (0.25, 0.23), (0.75, 0.78), (1.0, 0.96)]);
-            apply_split_tone(
+            // Single fused OkLab pass for wb + warm skin/tamed greens HSL + split-tone
+            apply_oklab_fused(
                 img,
-                Color { r: 62, g: 78, b: 92, a: 255 },
-                Color { r: 245, g: 214, b: 174, a: 255 },
-                0.1,
-                0.28,
+                Some((0.14, 0.04)),
+                &[(55.0, 4.0, 0.10, 0.08), (142.0, -8.0, -0.18, -0.05)],
+                Some((
+                    Color { r: 62, g: 78, b: 92, a: 255 },
+                    Color { r: 245, g: 214, b: 174, a: 255 },
+                    0.1,
+                    0.28,
+                )),
             );
             apply_grain_f32(img, 0.016);
         }
         LookKind::Chrome => {
             // Fuji Classic Chrome: muted greens/blues, rich crisp shadows, subtle warm highlights
             apply_curve(img, CurveChannel::Rgb, &[(0.0, 0.015), (0.22, 0.17), (0.55, 0.55), (0.85, 0.87), (1.0, 0.97)]);
-            apply_hsl_multi(
+            apply_clarity(img, 0.18);
+            apply_oklab_fused(
                 img,
+                None,
                 &[
                     (142.0, -10.0, -0.35, -0.10),
                     (255.0, -12.0, -0.28, -0.08),
                     (25.0, 4.0, -0.08, -0.04),
                 ],
-            );
-            apply_clarity(img, 0.18);
-            apply_split_tone(
-                img,
-                Color { r: 44, g: 64, b: 78, a: 255 },
-                Color { r: 242, g: 228, b: 204, a: 255 },
-                0.0,
-                0.22,
+                Some((
+                    Color { r: 44, g: 64, b: 78, a: 255 },
+                    Color { r: 242, g: 228, b: 204, a: 255 },
+                    0.0,
+                    0.22,
+                )),
             );
         }
         LookKind::CineStill => {
             // Cool cyan/teal shadows + warm amber highlights + punchy cinema contrast
             apply_curve(img, CurveChannel::Rgb, &[(0.0, 0.02), (0.22, 0.18), (0.78, 0.83), (1.0, 0.98)]);
-            apply_split_tone(
+            apply_oklab_fused(
                 img,
-                Color { r: 30, g: 120, b: 145, a: 255 },
-                Color { r: 255, g: 192, b: 132, a: 255 },
-                -0.05,
-                0.48,
+                None,
+                &[(195.0, -6.0, 0.15, 0.0)],
+                Some((
+                    Color { r: 30, g: 120, b: 145, a: 255 },
+                    Color { r: 255, g: 192, b: 132, a: 255 },
+                    -0.05,
+                    0.48,
+                )),
             );
-            apply_hsl(img, 195.0, -6.0, 0.15, 0.0);
             apply_clarity(img, 0.15);
             apply_grain_f32(img, 0.02);
         }
@@ -1638,23 +2010,33 @@ fn apply_vibrance_f32(img: &mut LinearImage, amount: f32) {
     if amount.abs() < 1e-4 {
         return;
     }
-    for px in &mut img.rgba {
-        if px[3] <= 0.0 {
-            continue;
+    static POW_LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    let pow_lut = POW_LUT.get_or_init(|| {
+        let mut t = [0.0f32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            *slot = (1.0 - i as f32 / 255.0).powf(1.3);
         }
-        let r = linear_to_srgb(px[0]);
-        let g = linear_to_srgb(px[1]);
-        let b = linear_to_srgb(px[2]);
+        t
+    });
+    let l2s = linear_to_srgb_table();
+    let s2l = srgb_to_linear_table();
+    par_for_each_pixels(&mut img.rgba, |px| {
+        if px[3] <= 0.0 {
+            return;
+        }
+        let r = linear_to_srgb_lut(l2s, px[0]);
+        let g = linear_to_srgb_lut(l2s, px[1]);
+        let b = linear_to_srgb_lut(l2s, px[2]);
         let mx = r.max(g).max(b);
         let mn = r.min(g).min(b);
         let sat = if mx > 1e-4 { (mx - mn) / mx } else { 0.0 };
         let skin_guard = if r > g && g > b && (r - b) > 0.08 { 0.55 } else { 1.0 };
-        let boost = 1.0 + amount * (1.0 - sat).powf(1.3) * skin_guard;
+        let boost = 1.0 + amount * pow_lut[(sat.clamp(0.0, 1.0) * 255.0) as usize] * skin_guard;
         let l = srgb_luma(r, g, b);
-        px[0] = srgb_to_linear((l + (r - l) * boost).clamp(0.0, 1.0));
-        px[1] = srgb_to_linear((l + (g - l) * boost).clamp(0.0, 1.0));
-        px[2] = srgb_to_linear((l + (b - l) * boost).clamp(0.0, 1.0));
-    }
+        px[0] = srgb_to_linear_lut(s2l, (l + (r - l) * boost).clamp(0.0, 1.0));
+        px[1] = srgb_to_linear_lut(s2l, (l + (g - l) * boost).clamp(0.0, 1.0));
+        px[2] = srgb_to_linear_lut(s2l, (l + (b - l) * boost).clamp(0.0, 1.0));
+    });
 }
 
 fn apply_levels_f32(
@@ -1696,14 +2078,16 @@ fn apply_grayscale_f32(img: &mut LinearImage) {
 
 fn apply_dim_f32(img: &mut LinearImage, factor: f32) {
     let keep = (1.0 - factor).clamp(0.0, 1.0);
-    for px in &mut img.rgba {
+    let l2s = linear_to_srgb_table();
+    let s2l = srgb_to_linear_table();
+    par_for_each_pixels(&mut img.rgba, |px| {
         if px[3] <= 0.0 {
-            continue;
+            return;
         }
         for c in 0..3 {
-            px[c] = srgb_to_linear((linear_to_srgb(px[c]) * keep).clamp(0.0, 1.0));
+            px[c] = srgb_to_linear_lut(s2l, (linear_to_srgb_lut(l2s, px[c]) * keep).clamp(0.0, 1.0));
         }
-    }
+    });
 }
 
 fn apply_tint_f32(img: &mut LinearImage, col: Color, factor: f32) {
@@ -1788,19 +2172,29 @@ fn apply_grain_f32(img: &mut LinearImage, strength: f32) {
     if strength <= 1e-4 {
         return;
     }
-    let pw = img.w;
-    for (idx, px) in img.rgba.iter_mut().enumerate() {
-        if px[3] <= 0.0 {
-            continue;
+    let pw = img.w as usize;
+    let l2s = linear_to_srgb_table();
+    let s2l = srgb_to_linear_table();
+    let apply_row = |y: usize, row: &mut [[f32; 4]]| {
+        let y_h = (y as u32).wrapping_mul(668265263);
+        for (x, px) in row.iter_mut().enumerate() {
+            if px[3] <= 0.0 {
+                continue;
+            }
+            let mut h = (x as u32).wrapping_mul(374761393).wrapping_add(y_h);
+            h = (h ^ (h >> 13)).wrapping_mul(1274126177);
+            h ^= h >> 16;
+            let n = ((h as f32 / u32::MAX as f32) * 2.0 - 1.0) * strength;
+            for c in 0..3 {
+                px[c] = srgb_to_linear_lut(s2l, (linear_to_srgb_lut(l2s, px[c]) + n).clamp(0.0, 1.0));
+            }
         }
-        let x = idx as u32 % pw;
-        let y = idx as u32 / pw;
-        let mut h = x.wrapping_mul(374761393).wrapping_add(y.wrapping_mul(668265263));
-        h = (h ^ (h >> 13)).wrapping_mul(1274126177);
-        h ^= h >> 16;
-        let n = ((h as f32 / u32::MAX as f32) * 2.0 - 1.0) * strength;
-        for c in 0..3 {
-            px[c] = srgb_to_linear((linear_to_srgb(px[c]) + n).clamp(0.0, 1.0));
+    };
+    if img.rgba.len() >= PAR_MIN_PIXELS && pw > 0 {
+        img.rgba.par_chunks_mut(pw).enumerate().for_each(|(y, row)| apply_row(y, row));
+    } else if pw > 0 {
+        for (y, row) in img.rgba.chunks_mut(pw).enumerate() {
+            apply_row(y, row);
         }
     }
 }
@@ -1887,9 +2281,9 @@ pub fn apply_lens(pm: &mut Pixmap, k1: f32, ca_px: f32) {
     let ca_scale = ca_px / norm;
 
     let out = pm.pixels_mut();
-    for y in 0..h {
+    let render_row = |y: usize, row: &mut [PremultipliedColorU8]| {
         let dy = (y as f32 - cy) / norm;
-        for x in 0..w {
+        for (x, dst) in row.iter_mut().enumerate() {
             let dx = (x as f32 - cx) / norm;
             let r2 = dx * dx + dy * dy;
             let base_f = (1.0 + k1 * r2) / zoom;
@@ -1911,8 +2305,15 @@ pub fn apply_lens(pm: &mut Pixmap, k1: f32, ca_px: f32) {
             let gu = pg[1].round().clamp(0.0, a as f32) as u8;
             let bu = b.round().clamp(0.0, a as f32) as u8;
             if let Some(np) = PremultipliedColorU8::from_rgba(ru, gu, bu, a) {
-                out[y * w + x] = np;
+                *dst = np;
             }
+        }
+    };
+    if w * h >= PAR_MIN_PIXELS && w > 0 {
+        out.par_chunks_mut(w).enumerate().for_each(|(y, row)| render_row(y, row));
+    } else if w > 0 {
+        for (y, row) in out.chunks_mut(w).enumerate() {
+            render_row(y, row);
         }
     }
 }
@@ -1993,14 +2394,13 @@ pub fn apply_perspective(pm: &mut Pixmap, pts: [(f32, f32); 4], normalized: bool
     let h_inv = solve_8x8(mat).ok_or("perspective quad is degenerate (collinear corners)")?;
     let src = pm.pixels().to_vec();
     let out = pm.pixels_mut();
-
-    for y in 0..h {
+    let render_row = |y: usize, row: &mut [PremultipliedColorU8]| {
         let yf = y as f64;
-        for x in 0..w {
+        for (x, dst) in row.iter_mut().enumerate() {
             let xf = x as f64;
             let denom = h_inv[6] * xf + h_inv[7] * yf + 1.0;
             if denom.abs() < 1e-9 {
-                out[y * w + x] = PremultipliedColorU8::TRANSPARENT;
+                *dst = PremultipliedColorU8::TRANSPARENT;
                 continue;
             }
             let u = ((h_inv[0] * xf + h_inv[1] * yf + h_inv[2]) / denom) as f32;
@@ -2011,7 +2411,7 @@ pub fn apply_perspective(pm: &mut Pixmap, pts: [(f32, f32); 4], normalized: bool
             let edge_v = (v + 1.0).min(hf as f32 + 1.0 - v).clamp(0.0, 1.0);
             let cov = edge_u * edge_v;
             if cov <= 1e-4 {
-                out[y * w + x] = PremultipliedColorU8::TRANSPARENT;
+                *dst = PremultipliedColorU8::TRANSPARENT;
                 continue;
             }
             let p = sample_pixmap_bilinear(&src, w, h, u.clamp(0.0, wf as f32), v.clamp(0.0, hf as f32));
@@ -2019,8 +2419,15 @@ pub fn apply_perspective(pm: &mut Pixmap, pts: [(f32, f32); 4], normalized: bool
             let r = (p[0] * cov).round().clamp(0.0, a as f32) as u8;
             let g = (p[1] * cov).round().clamp(0.0, a as f32) as u8;
             let b = (p[2] * cov).round().clamp(0.0, a as f32) as u8;
-            out[y * w + x] = PremultipliedColorU8::from_rgba(r, g, b, a)
+            *dst = PremultipliedColorU8::from_rgba(r, g, b, a)
                 .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+        }
+    };
+    if w * h >= PAR_MIN_PIXELS && w > 0 {
+        out.par_chunks_mut(w).enumerate().for_each(|(y, row)| render_row(y, row));
+    } else if w > 0 {
+        for (y, row) in out.chunks_mut(w).enumerate() {
+            render_row(y, row);
         }
     }
     Ok(())

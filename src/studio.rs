@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use image::ImageEncoder;
 use serde_json::{json, Value};
 
 use crate::darkroom;
@@ -833,19 +832,18 @@ fn encode_pixmap_bytes(
     quality: u8,
     dsl_meta: Option<&str>,
 ) -> Result<(&'static str, Vec<u8>), String> {
-    let rgba = render::pixmap_to_rgba(pm);
-    let mut buf = Vec::new();
     match format.to_ascii_lowercase().as_str() {
         "jpg" | "jpeg" => {
-            let rgb = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
-            let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
-            rgb.write_with_encoder(enc).map_err(|e| e.to_string())?;
+            let rgb = render::pixmap_to_rgb_bytes(pm);
+            let mut buf = Vec::new();
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
+            enc.encode(&rgb, pm.width(), pm.height(), image::ExtendedColorType::Rgb8)
+                .map_err(|e| e.to_string())?;
             Ok(("image/jpeg", buf))
         }
         _ => {
-            let enc = image::codecs::png::PngEncoder::new(&mut buf);
-            enc.write_image(&rgba, rgba.width(), rgba.height(), image::ExtendedColorType::Rgba8)
-                .map_err(|e| e.to_string())?;
+            // Fast PNG compression for live Studio previews (`dsl_meta.is_none()`), default for file export.
+            let mut buf = render::encode_pixmap_png(pm, dsl_meta.is_none())?;
             if let Some(d) = dsl_meta {
                 buf = render::inject_png_itxt(&buf, "picta_dsl", d);
             }
