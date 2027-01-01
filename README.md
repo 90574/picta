@@ -1,6 +1,6 @@
 # Picta
 
-A **~4.3 MB, zero-dependency, pure-Rust 2D typography, pro darkroom & motion timeline engine** with a deterministic **Visual & Aesthetic Oracle** — built for AI coding agents.
+A **~3.6 MB, zero-dependency, pure-Rust 2D typography, pro darkroom & motion timeline engine** with a deterministic **Visual & Aesthetic Oracle** — built for AI coding agents.
 
 Image generators excel at lighting and texture, but break Chinese/Latin typography and require re-rolling on every text edit. Picta is the deterministic **typography & finishing layer**: pass a real photograph or clean backdrop, compile a compact indent+pipe DSL into PNG/JPG/WebP in milliseconds, and get a `<200`-token diagnostic JSON so agents self-correct without guessing pixel coordinates.
 
@@ -15,7 +15,7 @@ Image generators excel at lighting and texture, but break Chinese/Latin typograp
 | **ImageMagick CLI** | ~100 MB+ external delegates | Manual pixel math & fragile `-gravity` stack | Silent visual failures |
 | **Headless Chromium** | ~300 MB+ browser runtime | Full CSS (heavy cold start) | Requires vision-model screenshots |
 | **Raw SVG** | Lightweight | No auto-wrap / no Flexbox (blind `x,y` guessing) | Clipping & overlap unseen |
-| **Picta** | **~3.8 MB single binary** | **`taffy` Flexbox + print & kinetic typography (`serif`, `vertical`, `pangu`, `skew`, `color=grad(...)`, `outline`) + 3-layer cutout compositing (`chroma_key`, `mask_img`, `rim_light`, `radial`, `glow`) + `qr` / `seal`** | **Deterministic pixel, WCAG & aesthetic JSON oracle + `--autofix`** |
+| **Picta** | **~3.6 MB single binary** | **`taffy` Flexbox + print & kinetic typography (`serif`, `vertical`, `pangu`, `skew`, `color=grad(...)`, `outline`) + 3-layer cutout compositing (`chroma_key`, `mask_img`, `rim_light`, `radial`, `glow`) + `qr` / `seal`** | **Deterministic pixel, WCAG & aesthetic JSON oracle + `--autofix`** |
 
 ![Picta v0.8 Motion Timeline Promo Storyboard](examples/v08_picta_promo_storyboard.png)
 
@@ -44,12 +44,12 @@ picta --help
 git clone https://github.com/90574/picta.git
 cd picta
 cargo build --release
-# Binary: target/release/picta (~3.7 MB with bundled DejaVu Sans fallback)
+# Binary: target/release/picta (~3.6 MB with subsetted DejaVu Sans fallback)
 
 # Optional: install into ~/.cargo/bin
 cargo install --path .
 
-# Optional bare build without embedded fallback font (~3.0 MB):
+# Optional bare build without embedded fallback font (~3.5 MB):
 cargo build --release --no-default-features
 ```
 
@@ -168,6 +168,7 @@ canvas poster #d8dce0
   - **Parametric Local Masks** (on `adjust` for non-destructive local retouching, or on nodes for alpha masking): `mask_radial`, `mask_linear`, `mask_luma`, `mask_skin`, `mask_img`
   - **Classic Compositor**: `grad(...)`, `radial(...)`, `blur`, `dim`, `tint`, `opacity`, `round`, `grayscale`, `fade`, `glass`, `shadow`, `grain`, `duotone`, `vignette`, `contrast`, `saturate`, `warmth`, `vibrance`, `levels`, `sharpen`, `fill_img`, `mask`, `chroma_key`, `rim_light`, `motion_blur`, `chromatic`, `halftone`, `gradient_map`, `glow`, `frame`, `scrim`
 - **Reference Scaffold & Tone Diagnosis (`probe --scaffold`)**: deterministically infers palette, quiet zones, photographic `tone` issues (`underexposed`, `hazy`, `cool_cast`, `flat_contrast`) + `suggested_adjust`, and editable Picta DSL skeletons (`auto`, `vertical`, `cinema`)
+- **Performance & Footprint**: **~3.6 MB** stripped binary (`panic=abort`, subsetted fallback font, minimal `taffy`/`tiny-skia` features); multi-core `rayon` Linear-f32 darkroom, fast vectorized OkLab `cbrt`, O(N) Kovesi 3-pass blur/shadow, ROI-cropped local masks, cached fitted & filtered layers, automatic `Rgb8` opaque PNGs, and persistent multi-core timeline workers with O(1)-RAM streaming video decode (**~50 ms** typographic cards, **~280 ms** 1200×800 full darkroom+perspective, **~1.6 s** 4K 3600×2400, **30+ fps** real-time 720p30 MP4 export on Apple Silicon)
 
 ---
 
