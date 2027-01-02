@@ -1,20 +1,20 @@
 # Full-bleed editorial photograph poster using print typography:
 # serif (Songti SC / Georgia), multi-weight (light/medium), wide tracking, palette(), zero boxes/pills.
 canvas 1200x675 palette(dark)
-  img "assets/arch_light.jpg" fit=cover | fade(left, 0.48, palette(dark, 0.45))
+  img "assets/arch_light.jpg" fit=cover | fade(left, 0.52, palette(dark, 0.62))
 
   # Top quiet gallery folio (wide-tracked small uppercase)
   row @top-center margin=36,56 w=1088 justify=between align=center
-    text "EXHIBITION  NO. 04" size=11 weight=medium tracking=3.2 color=#f5f2ebdd
-    text "AUTUMN / 2026" size=11 weight=medium tracking=3.2 color=#f5f2ebdd
+    text "EXHIBITION  NO. 04" size=11 weight=medium tracking=3.2 color=#f5f2eb
+    text "AUTUMN / 2026" size=11 weight=medium tracking=3.2 color=#f5f2eb
 
   # Frameless typography living directly in the shadowed plaster negative space on the left
   col @left margin=56 w=440 gap=24
     rect w=32 h=1 bg=#f5f2ebaa
     col gap=14
       text "留白之处\n器物自生" size=64 serif weight=light tracking=3 line-height=1.24 color=#f7f4ee
-      text "STILLNESS IN STONE & LIGHT" size=11 weight=medium tracking=3.5 color=#e7e2d8dd
-    text "不套框、不堆装饰，\n让自然光影成为主体，\n字距与比例自行说话。" size=15 weight=light tracking=0.8 line-height=1.85 color=#e7e2d8dd
+      text "STILLNESS IN STONE & LIGHT" size=11 weight=medium tracking=3.5 color=#f5f2eb
+    text "不套框、不堆装饰，\n让自然光影成为主体，\n字距与比例自行说话。" size=15 weight=light tracking=0.8 line-height=1.85 color=#f5f2eb
 
   # Bottom-left quiet colophon
-  text "PICTA  TYPOGRAPHY  ·  GALLERY  SERIES" @bottom-left margin=36,56 size=10 weight=medium tracking=2.8 color=#e7e2d8cc
+  text "PICTA  TYPOGRAPHY  ·  GALLERY  SERIES" @bottom-left margin=36,56 size=10 weight=medium tracking=2.8 color=#f5f2eb

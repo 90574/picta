@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::{json, Value};
 
-use crate::asset::resolve_path;
+use crate::asset::{guard_path, resolve_guarded};
 use crate::dsl;
 use crate::engine::{execute_dsl, execute_tweak, RunOptions};
 use crate::font::FontCtx;
@@ -85,43 +85,6 @@ pub fn handle_request_with_root(
             "error": { "code": code, "message": msg }
         }),
     })
-}
-
-fn guard_path(path: &Path, root: Option<&Path>) -> Result<PathBuf, String> {
-    let Some(root_dir) = root else {
-        return Ok(path.to_path_buf());
-    };
-    let resolved = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        root_dir.join(path)
-    };
-    // Canonicalize existing path or its closest existing ancestor to prevent `..` escape.
-    let check_target = if resolved.exists() {
-        std::fs::canonicalize(&resolved).map_err(|e| format!("path error '{}': {e}", resolved.display()))?
-    } else {
-        let mut anc = resolved.as_path();
-        let mut tail = Vec::new();
-        while !anc.exists() {
-            if let Some(name) = anc.file_name() {
-                tail.push(name.to_os_string());
-            }
-            anc = anc.parent().ok_or_else(|| format!("invalid path '{}'", resolved.display()))?;
-        }
-        let mut base = std::fs::canonicalize(anc).map_err(|e| format!("path error: {e}"))?;
-        for seg in tail.into_iter().rev() {
-            base.push(seg);
-        }
-        base
-    };
-    if !check_target.starts_with(root_dir) {
-        return Err(format!(
-            "path '{}' is outside allowed MCP --root '{}'",
-            path.display(),
-            root_dir.display()
-        ));
-    }
-    Ok(check_target)
 }
 
 fn tools_list() -> Value {
@@ -277,6 +240,7 @@ fn call_tool(params: &Value, font_ctx: &mut FontCtx, root: Option<&Path>) -> Val
                                 quality,
                                 autofix,
                                 vars: Some(&vars),
+                                sandbox_root: root,
                             },
                         )
                         .map(|r| serde_json::to_string(&r).unwrap_or_else(|_| "{}".into())),
@@ -315,6 +279,7 @@ fn call_tool(params: &Value, font_ctx: &mut FontCtx, root: Option<&Path>) -> Val
                             quality: 90,
                             autofix,
                             vars: Some(&vars),
+                            sandbox_root: root,
                         },
                     )
                     .map(|r| serde_json::to_string(&r).unwrap_or_else(|_| "{}".into())),
@@ -333,14 +298,12 @@ fn call_tool(params: &Value, font_ctx: &mut FontCtx, root: Option<&Path>) -> Val
                 _ => None,
             };
             match path {
-                Ok(p) => {
-                    let full = resolve_path(Path::new(base), p);
-                    match guard_path(&full, root) {
-                        Ok(safe) => probe::probe_image_with_scaffold(&safe, scaffold_style)
-                            .map(|r| serde_json::to_string(&r).unwrap_or_else(|_| "{}".into())),
-                        Err(e) => Err(e),
-                    }
-                }
+                Ok(p) => guard_path(Path::new(base), root)
+                    .and_then(|b| resolve_guarded(&b, p, root))
+                    .and_then(|safe| {
+                        probe::probe_image_with_scaffold(&safe, scaffold_style)
+                            .map(|r| serde_json::to_string(&r).unwrap_or_else(|_| "{}".into()))
+                    }),
                 Err(e) => Err(e.to_string()),
             }
         }
@@ -394,6 +357,7 @@ fn call_tool(params: &Value, font_ctx: &mut FontCtx, root: Option<&Path>) -> Val
                                 include_nodes: true,
                                 strict,
                                 size_override,
+                                sandbox_root: root,
                                 ..RunOptions::default()
                             },
                         )

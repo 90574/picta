@@ -1,11 +1,12 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use cosmic_text::{
     Align as CtAlign, Attrs, Buffer, Color as CtColor, Family, FontSystem, Metrics, Shaping,
     SwashCache, Weight, Wrap,
 };
 
+use crate::asset;
 use crate::dsl::{Align, Color, FontWeight};
 
 pub struct FontCtx {
@@ -14,6 +15,7 @@ pub struct FontCtx {
     cjk_sans_family: Option<String>,
     cjk_serif_family: Option<String>,
     loaded_files: HashSet<String>,
+    sandbox_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -283,6 +285,7 @@ impl FontCtx {
             cjk_sans_family,
             cjk_serif_family,
             loaded_files: HashSet::new(),
+            sandbox_root: None,
         }
     }
 
@@ -299,7 +302,12 @@ impl FontCtx {
             cjk_sans_family: None,
             cjk_serif_family: None,
             loaded_files: HashSet::new(),
+            sandbox_root: None,
         }
+    }
+
+    pub fn set_sandbox_root(&mut self, root: Option<&Path>) {
+        self.sandbox_root = root.map(Path::to_path_buf);
     }
 
     fn nearest_weight(&self, family: &str, target: u16) -> Weight {
@@ -316,9 +324,10 @@ impl FontCtx {
     pub fn load_font_file_if_path(&mut self, font_spec: &str) -> Result<Option<String>, String> {
         let p = Path::new(font_spec);
         if p.exists() && p.is_file() {
-            let key = font_spec.to_string();
+            let safe = asset::guard_path(p, self.sandbox_root.as_deref())?;
+            let key = safe.to_string_lossy().into_owned();
             if !self.loaded_files.contains(&key) {
-                let bytes = std::fs::read(p)
+                let bytes = std::fs::read(&safe)
                     .map_err(|e| format!("failed to read font '{font_spec}': {e}"))?;
                 self.font_system.db_mut().load_font_data(bytes);
                 self.loaded_files.insert(key);

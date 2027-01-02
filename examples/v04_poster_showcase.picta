@@ -1,24 +1,24 @@
 # Picta v0.4 Print & Commercial Poster Showcase:
 # Pangu CJK-Latin spacing, blend=screen, rotate=90 folio, traditional vermilion seal, scannable QR code, vignette.
 canvas 1200x675 palette(dark)
-  img "assets/arch_light.jpg" fit=cover | warmth(0.08) | vignette(0.35) | fade(left, 0.50, palette(dark, 0.55))
+  img "assets/arch_light.jpg" fit=cover | warmth(0.08) | vignette(0.35) | fade(left, 0.52, palette(dark, 0.65))
 
   # Top editorial index with automatic Pangu spacing between CJK and Latin/digits
   row @top-left margin=36,56 w=1088 justify=between align=center
-    text "2026秋季器物展 · NO.04" size=12 weight=medium tracking=2.6 color=#e7e2d8dd
-    text "KYOTO  ·  OCT 12 — NOV 30" size=11 weight=medium tracking=2.8 color=#f7f4eedd
+    text "2026秋季器物展 · NO.04" size=12 weight=medium tracking=2.6 color=#f7f4ee
+    text "KYOTO  ·  OCT 12 — NOV 30" size=11 weight=medium tracking=2.8 color=#f7f4ee
 
   # Main left negative-space typography (clean, unforced, zero clashing stamps)
   col @left margin=56 w=460 gap=18
     text "静光\n器物" size=74 serif light tracking=3 line-height=1.18 color=#f7f4ee
-    text "当自然光穿过石墙与陶土，\n器物在2026年的秋日静静显形。" size=16 weight=light line-height=1.75 color=#e7e2d8dd
+    text "当自然光穿过石墙与陶土，\n器物在2026年的秋日静静显形。" size=16 weight=light line-height=1.75 color=#f7f4ee
 
   # Bottom-left commercial footer with scannable QR code
   row @bottom-left margin=36,56 gap=16 align=end
     qr "https://github.com/90574/picta" size=76 color=#1c1917 bg=#f7f4ee r=6 dots quiet=2
     col gap=4
       text "预约观展与电子画册" size=13 weight=medium color=#f7f4ee
-      text "SCAN FOR CATALOG · 每日10:00-18:00" size=11 weight=light tracking=1.2 color=#e7e2d8cc
+      text "SCAN FOR CATALOG · 每日10:00-18:00" size=11 weight=light tracking=1.2 color=#f7f4ee
 
-  # Subtle vertical rotated margin folio printed into right stone texture via multiply blend
-  text "EDITION  04  /  2026" @right margin=24 size=10 weight=medium tracking=3 rotate=90 color=#1c1917 blend=multiply
+  # Vertical rotated margin folio along the right stone edge with automatic contrast scrim
+  text "EDITION  04  /  2026" @right margin=24 size=10 weight=medium tracking=3 rotate=90 color=auto | scrim(auto)

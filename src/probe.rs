@@ -4,7 +4,7 @@ use std::path::Path;
 use image::{imageops::FilterType, RgbaImage};
 use serde::Serialize;
 
-use crate::asset::{contrast_ratio, load_rgba_cached, relative_luminance, resolve_path};
+use crate::asset::{contrast_ratio, load_rgba_cached, relative_luminance, resolve_guarded};
 use crate::dsl::Focus;
 
 #[derive(Debug, Clone, Serialize)]
@@ -655,13 +655,22 @@ impl EnergyMap {
 /// Resolve `palette(dominant|accent|dark|light[, alpha])` color tokens in raw DSL
 /// using the first `img "..."` found in the document (zero AST churn, works in all color slots).
 pub fn resolve_palette_tokens(src: &str, base_dir: &Path) -> Result<String, String> {
+    resolve_palette_tokens_guarded(src, base_dir, None)
+}
+
+pub fn resolve_palette_tokens_guarded(
+    src: &str,
+    base_dir: &Path,
+    sandbox_root: Option<&Path>,
+) -> Result<String, String> {
     if !src.contains("palette(") {
         return Ok(src.to_string());
     }
 
     let img_src = find_first_img_path(src)
         .ok_or_else(|| "palette(...) requires at least one img \"path\" in the document".to_string())?;
-    let report = probe_image(&resolve_path(base_dir, &img_src))?;
+    let safe_path = resolve_guarded(base_dir, &img_src, sandbox_root)?;
+    let report = probe_image(&safe_path)?;
     let dom = parse_hex_rgb(&report.palette.dominant).unwrap_or([24, 24, 27]);
     let acc = parse_hex_rgb(&report.palette.accent).unwrap_or([184, 50, 32]);
     // Low-saturation deep surface harmonized with the photo's dominant hue.

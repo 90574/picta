@@ -1,13 +1,10 @@
-# Picta v0.1 demo card
+# Picta minimal showcase card (passes --strict with zero warnings)
 canvas 1200x630 #0f172a
-  rect @center w=1080 h=510 bg=#1e293b r=24 border=#334155:2
-    col @center pad=48 gap=20 max-w=940 align=center
-      row gap=12 align=center
-        rect bg=#38bdf8 r=8 pad=6,14
-          text "v0.1" size=20 color=#0f172a bold
-        rect bg=#334155 r=8 pad=6,14
-          text "PURE RUST" size=20 color=#e2e8f0 bold
-      text "Picta 2D Engine" size=64 color=#ffffff bold align=center
-      text "零依赖、毫秒级冷启动、面向 AI Agent 的确定性排版与视觉体检引擎" size=26 color=#cbd5e1 align=center
-    rect @bottom-right margin=24 bg=#0f172a r=10 pad=8,16 border=#475569:1
-      text "CLI + MCP" size=18 color=#38bdf8 bold
+  col @center pad=48 gap=20 max-w=920 align=center
+    row gap=16 align=center
+      text "PICTA" size=13 weight=bold tracking=3 color=#38bdf8
+      rect w=1 h=14 bg=#334155
+      text "PURE RUST · SINGLE BINARY" size=12 weight=medium tracking=2.5 color=#94a3b8
+    text "Picta 2D Engine" size=64 color=#ffffff bold align=center
+    text "零外部运行时、毫秒级冷启动、面向 AI Agent 的确定性排版与视觉体检引擎" size=24 color=#cbd5e1 align=center
+  text "CLI + MCP" @bottom-right margin=32,48 size=13 weight=medium tracking=2.5 color=#38bdf8

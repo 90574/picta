@@ -348,6 +348,7 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<bool, String> {
                 quality: c.quality,
                 autofix: c.autofix,
                 vars: Some(&c.vars),
+                sandbox_root: None,
             };
             let (rep, pm) = execute_single_page_pixmap(page_src, &base_dir, font_ctx, &opts)?;
             overall = roll_up_status(overall, rep.status);
@@ -382,6 +383,7 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<bool, String> {
                 quality: c.quality,
                 autofix: c.autofix,
                 vars: Some(&c.vars),
+                sandbox_root: None,
             },
         )?;
         let ok = report.status != "error";
@@ -422,6 +424,7 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<bool, String> {
                 quality: c.quality,
                 autofix: c.autofix,
                 vars: Some(&c.vars),
+                sandbox_root: None,
             },
         )?;
         overall = roll_up_status(overall, report.status);
@@ -500,6 +503,7 @@ fn run_inspect(args: &[String], font_ctx: &mut FontCtx) -> Result<bool, String> 
             quality: 90,
             autofix: c.autofix,
             vars: Some(&c.vars),
+            sandbox_root: None,
         },
     )?;
 
@@ -579,6 +583,7 @@ fn run_batch(args: &[String], font_ctx: &mut FontCtx) -> Result<bool, String> {
                 quality: c.quality,
                 autofix: c.autofix,
                 vars: Some(&row),
+                sandbox_root: None,
             },
         )?;
         overall = roll_up_status(overall, rep.status);

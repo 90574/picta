@@ -28,7 +28,7 @@ canvas 1200x630 #0f172a
     row gap=12 align=center
       rect bg=#38bdf8 r=8 pad=6,14
         text "v0.1" size=20 color=#0f172a bold
-      text "Zero-dep 2D Engine for AI" size=24 color=#cbd5e1
+      text "Pure-Rust 2D Engine for AI" size=24 color=#cbd5e1
   img "badge.png" @bottom-right margin=24 w=96 | round(12)
 ```
 
@@ -124,17 +124,20 @@ DSL text ──▶ parser (AST) ──▶ layout (taffy + cosmic-text measuremen
 | Serialization | `serde` + `serde_json` | Diagnostic JSON + MCP stdio JSON-RPC |
 
 Single crate, flat `src/` layout:
+- `src/asset.rs` — path resolution, `--root` sandbox path guard, cached RGBA image store, WCAG luminance/contrast math
 - `src/dsl.rs` — AST + indent/pipe parser
 - `src/icon.rs` — 30 built-in 24×24 vector icons + compact SVG path parser
 - `src/font.rs` — `cosmic-text` font system init + embedded fallback + text measurement
-- `src/layout.rs` — AST → `taffy` tree + `@anchor`/`@auto*` overlay solver → resolved `Rect`s
+- `src/layout.rs` — AST → `taffy` tree + `@anchor`/`@auto*` overlay solver → resolved `Rect`s + cached shaped text
 - `src/probe.rs` — palette extraction, `palette()` resolver, saliency crop, energy map, `--scaffold`
 - `src/qr.rs` — pure-Rust ISO/IEC 18004 QR Code encoder (Byte mode, EC Level M, V1..V10)
-- `src/workflow.rs` — template variables, multi-page splitting, batch CSV/JSONL, contact sheets, `--autofix`, surgical `tweak`
+- `src/workflow.rs` — template variables, multi-page splitting, batch CSV/JSONL, contact sheets, typed `--autofix`, surgical `tweak`
 - `src/render.rs` — `tiny-skia` painter + compositor/mask/frame pipe filters + QR/seal/infographic primitives + debug overlay
-- `src/oracle.rs` — 12 deterministic Visual & Aesthetic checks + quantitative fix report
-- `src/mcp.rs` — synchronous stdio JSON-RPC 2.0 MCP server (`render`, `inspect`, `probe`, `tweak`) with optional `--root` directory sandbox
-- `src/main.rs` — CLI entrypoint (`render`, `inspect`, `probe`, `tweak`, `batch`, `mcp`)
+- `src/oracle.rs` — 12 deterministic Visual & Aesthetic checks + typed `AutofixAction` + quantitative fix report
+- `src/engine.rs` — shared composition pipeline (`execute_dsl`, `execute_tweak`, contact sheets, status roll-up)
+- `src/mcp.rs` — synchronous stdio JSON-RPC 2.0 MCP server (`render`, `inspect`, `probe`, `tweak`) with `--root` sandbox
+- `src/lib.rs` — crate facade re-exporting the Composition Engine interface
+- `src/main.rs` — thin CLI adapter (`render`, `inspect`, `probe`, `tweak`, `batch`, `mcp`)
 
 ---
 

@@ -1,11 +1,11 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use image::RgbaImage;
 
-use crate::dsl::Color;
+use crate::dsl::{Color, Document, Filter, Node, NodeKind};
 
 #[derive(Debug, Clone, Copy)]
 pub struct BackdropPoint {
@@ -40,6 +40,115 @@ pub fn resolve_path(base_dir: &Path, src: &str) -> PathBuf {
     } else {
         base_dir.join(p)
     }
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Canonicalize `path` (or its closest existing ancestor) and verify it stays inside `root` when set.
+pub fn guard_path(path: &Path, root: Option<&Path>) -> Result<PathBuf, String> {
+    let Some(root_dir) = root else {
+        return Ok(path.to_path_buf());
+    };
+    let canon_root = std::fs::canonicalize(root_dir)
+        .map_err(|e| format!("invalid sandbox --root '{}': {e}", root_dir.display()))?;
+    let resolved = if path.is_absolute() {
+        normalize_lexical(path)
+    } else {
+        normalize_lexical(&canon_root.join(path))
+    };
+    let check_target = if resolved.exists() {
+        std::fs::canonicalize(&resolved)
+            .map_err(|e| format!("path error '{}': {e}", resolved.display()))?
+    } else {
+        let mut anc = resolved.as_path();
+        let mut tail = Vec::new();
+        while !anc.exists() {
+            if let Some(name) = anc.file_name() {
+                tail.push(name.to_os_string());
+            }
+            anc = anc
+                .parent()
+                .ok_or_else(|| format!("invalid path '{}'", resolved.display()))?;
+        }
+        let mut base = std::fs::canonicalize(anc).map_err(|e| format!("path error: {e}"))?;
+        for seg in tail.into_iter().rev() {
+            base.push(seg);
+        }
+        normalize_lexical(&base)
+    };
+    if !check_target.starts_with(&canon_root) {
+        return Err(format!(
+            "path '{}' is outside allowed MCP --root '{}'",
+            path.display(),
+            canon_root.display()
+        ));
+    }
+    Ok(check_target)
+}
+
+pub fn resolve_guarded(base_dir: &Path, src: &str, root: Option<&Path>) -> Result<PathBuf, String> {
+    guard_path(&resolve_path(base_dir, src), root)
+}
+
+fn looks_like_font_path(spec: &str, base_dir: &Path) -> bool {
+    if spec.contains('/') || spec.contains('\\') || spec.starts_with('.') {
+        return true;
+    }
+    let lower = spec.to_ascii_lowercase();
+    if lower.ends_with(".ttf")
+        || lower.ends_with(".otf")
+        || lower.ends_with(".ttc")
+        || lower.ends_with(".woff")
+        || lower.ends_with(".woff2")
+    {
+        return true;
+    }
+    Path::new(spec).exists() || base_dir.join(spec).exists()
+}
+
+/// Validate all filesystem resource references (`img`, `font`, `mask_img`, `fill_img`) inside a parsed
+/// `Document` against `root` when sandboxing is enabled.
+pub fn validate_doc_paths(doc: &mut Document, base_dir: &Path, root: Option<&Path>) -> Result<(), String> {
+    if root.is_none() {
+        return Ok(());
+    }
+    validate_nodes(&mut doc.children, base_dir, root)
+}
+
+fn validate_nodes(nodes: &mut [Node], base_dir: &Path, root: Option<&Path>) -> Result<(), String> {
+    for node in nodes {
+        match &mut node.kind {
+            NodeKind::Img { src, .. } => {
+                resolve_guarded(base_dir, src, root)?;
+            }
+            NodeKind::Text { font: Some(spec), .. } if looks_like_font_path(spec, base_dir) => {
+                let safe = resolve_guarded(base_dir, spec, root)?;
+                *spec = safe.to_string_lossy().into_owned();
+            }
+            _ => {}
+        }
+        for filter in &node.common.filters {
+            if let Filter::MaskImg { path, .. } | Filter::FillImg { path, .. } = filter {
+                resolve_guarded(base_dir, path, root)?;
+            }
+        }
+        validate_nodes(&mut node.children, base_dir, root)?;
+    }
+    Ok(())
 }
 
 type RgbaCacheMap = HashMap<(PathBuf, u128), Arc<RgbaImage>>;

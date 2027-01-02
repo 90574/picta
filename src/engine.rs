@@ -3,6 +3,7 @@ use std::path::Path;
 
 use tiny_skia::Pixmap;
 
+use crate::asset;
 use crate::dsl;
 use crate::font::FontCtx;
 use crate::layout;
@@ -21,6 +22,7 @@ pub struct RunOptions<'a> {
     pub quality: u8,
     pub autofix: bool,
     pub vars: Option<&'a HashMap<String, String>>,
+    pub sandbox_root: Option<&'a Path>,
 }
 
 impl Default for RunOptions<'_> {
@@ -35,6 +37,7 @@ impl Default for RunOptions<'_> {
             quality: 90,
             autofix: false,
             vars: None,
+            sandbox_root: None,
         }
     }
 }
@@ -67,8 +70,9 @@ pub fn execute_single_page_pixmap(
     font_ctx: &mut FontCtx,
     opts: &RunOptions<'_>,
 ) -> Result<(Report, Pixmap), String> {
-    let expanded = probe::resolve_palette_tokens(page_src, base_dir)?;
+    let expanded = probe::resolve_palette_tokens_guarded(page_src, base_dir, opts.sandbox_root)?;
     let mut doc = dsl::parse(&expanded)?;
+    asset::validate_doc_paths(&mut doc, base_dir, opts.sandbox_root)?;
     if let Some((w, h)) = opts.size_override {
         doc.width = w;
         doc.height = h;
@@ -76,6 +80,7 @@ pub fn execute_single_page_pixmap(
     let scale = opts.scale.clamp(0.25, 4.0);
     doc.scale_by(scale);
 
+    font_ctx.set_sandbox_root(opts.sandbox_root);
     let mut all_fixes: Vec<String> = Vec::new();
     let max_passes = if opts.autofix { 3 } else { 1 };
     let mut resolved = Vec::new();
@@ -83,8 +88,20 @@ pub fn execute_single_page_pixmap(
     let mut report: Option<Report> = None;
 
     for pass in 0..max_passes {
-        resolved = layout::solve(&doc, font_ctx, base_dir)?;
-        let out = render::render(&doc, &resolved, font_ctx, base_dir)?;
+        resolved = match layout::solve(&doc, font_ctx, base_dir) {
+            Ok(r) => r,
+            Err(e) => {
+                font_ctx.set_sandbox_root(None);
+                return Err(e);
+            }
+        };
+        let out = match render::render(&doc, &resolved, font_ctx, base_dir) {
+            Ok(o) => o,
+            Err(e) => {
+                font_ctx.set_sandbox_root(None);
+                return Err(e);
+            }
+        };
         let rep = oracle::inspect(
             &out.pixmap,
             &resolved,
@@ -107,6 +124,7 @@ pub fn execute_single_page_pixmap(
         report = Some(rep);
         break;
     }
+    font_ctx.set_sandbox_root(None);
 
     let pixmap = out_pm.expect("render executed at least once");
     let mut report = report.expect("oracle executed at least once");

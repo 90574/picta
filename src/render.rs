@@ -591,18 +591,33 @@ fn paint_node(
                 .iter()
                 .find(|f| matches!(f, Filter::Scrim(_)))
             {
-                let bg_arg = backdrop_ref.map(|(bg, ox, oy)| {
-                    (
-                        bg,
-                        RectF {
-                            x: shifted_rect.x + ox,
-                            y: shifted_rect.y + oy,
-                            w: shifted_rect.w,
-                            h: shifted_rect.h,
-                        },
-                    )
-                });
-                let backdrop = sample_backdrop_stats(target, shifted_rect, bg_arg);
+            let sample_rect = if has_transform {
+                let corners = [
+                    map_screen_pt(node_tf, 0.0, 0.0),
+                    map_screen_pt(node_tf, rect.w, 0.0),
+                    map_screen_pt(node_tf, 0.0, rect.h),
+                    map_screen_pt(node_tf, rect.w, rect.h),
+                ];
+                let min_x = corners.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+                let max_x = corners.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max);
+                let min_y = corners.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+                let max_y = corners.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+                RectF { x: min_x, y: min_y, w: (max_x - min_x).max(1.0), h: (max_y - min_y).max(1.0) }
+            } else {
+                shifted_rect
+            };
+            let bg_arg = backdrop_ref.map(|(bg, ox, oy)| {
+                (
+                    bg,
+                    RectF {
+                        x: sample_rect.x + ox,
+                        y: sample_rect.y + oy,
+                        w: sample_rect.w,
+                        h: sample_rect.h,
+                    },
+                )
+            });
+            let backdrop = sample_backdrop_stats(target, sample_rect, bg_arg);
                 let (fg_colors, local_peak_a) = sample_local_fg_swatch(local);
                 let logical_size = *size / doc_scale.max(0.25);
                 let is_large = logical_size >= 24.0 || (weight.is_bold() && logical_size >= 18.67);
@@ -3036,15 +3051,16 @@ fn paint_text_scrim(
 
     let chosen_alpha = match strength {
         Some(a) => Some(a),
-        None if cur_ratio < min_ratio => {
+        // Leave headroom above min_ratio so sub-pixel thin strokes and textured tiles still pass real-pixel WCAG.
+        None if cur_ratio < min_ratio + 0.6 => {
             let mut found = 0.90f32;
-            for cand in [0.25f32, 0.40, 0.55, 0.70, 0.82, 0.90, 0.96] {
+            for cand in [0.35f32, 0.50, 0.65, 0.78, 0.88, 0.95] {
                 let blended = BackdropStats {
                     low: blend_pt(backdrop.low, cand),
                     median: blend_pt(backdrop.median, cand),
                     high: blend_pt(backdrop.high, cand),
                 };
-                if worst_ratio(blended) >= min_ratio + 0.2 {
+                if worst_ratio(blended) >= min_ratio + 0.6 {
                     found = cand;
                     break;
                 }

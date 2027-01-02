@@ -23,15 +23,18 @@ Image generators excel at lighting and texture, but break Chinese/Latin typograp
 
 ## Installation Guide / 安装指南
 
-Requires Rust (`rustc` / `cargo`, 1.75+). No ImageMagick, no Node.js, no headless browser.
+No ImageMagick, no Node.js, no headless browser.
 
-### Option 1: Install directly from GitHub (Recommended)
+### Option 1: Prebuilt binary (No Rust required)
+Download the single native binary for macOS (`aarch64` / `x86_64`), Linux, or Windows from [GitHub Releases](https://github.com/90574/picta/releases), unpack, and place `picta` on your `PATH`.
+
+### Option 2: Install via Cargo (Rust 1.75+)
 ```bash
 cargo install --git https://github.com/90574/picta
 picta --help
 ```
 
-### Option 2: Build from source
+### Option 3: Build from source
 ```bash
 git clone https://github.com/90574/picta.git
 cd picta

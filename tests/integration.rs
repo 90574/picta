@@ -1348,4 +1348,132 @@ canvas 600x300 #ffffff
             "typed autofix must work regardless of fix prose: {fixes:?}"
         );
     }
+
+    #[test]
+    fn mcp_root_sandbox_blocks_dsl_img_filter_font_and_palette_escapes() {
+        let base = env::temp_dir().join(format!("picta_sbx_test_{}", std::process::id()));
+        let root_dir = base.join("root");
+        let outside_dir = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let img = image::RgbaImage::from_pixel(32, 32, image::Rgba([40, 80, 120, 255]));
+        let secret_img = outside_dir.join("secret.png");
+        let inside_img = root_dir.join("inside.png");
+        img.save(&secret_img).unwrap();
+        img.save(&inside_img).unwrap();
+        let secret_font = outside_dir.join("secret.ttf");
+        std::fs::write(&secret_font, b"not-a-real-font").unwrap();
+
+        let mut fc = FontCtx::new();
+        let out_file = root_dir.join("out.png");
+
+        let blocked_cases = [
+            format!("canvas 200x120 #0f172a\n  img \"{}\" fit=cover\n", secret_img.display()),
+            "canvas 200x120 #0f172a\n  img \"../outside/secret.png\" fit=cover\n".to_string(),
+            format!(
+                "canvas 200x120 #0f172a\n  rect @center w=80 h=80 bg=#ffffff | mask_img(\"{}\")\n",
+                secret_img.display()
+            ),
+            "canvas 200x120 #0f172a\n  text \"HI\" @center size=32 color=#ffffff | fill_img(\"../outside/secret.png\")\n"
+                .to_string(),
+            format!(
+                "canvas 200x120 #0f172a\n  text \"HI\" @center size=24 color=#ffffff font=\"{}\"\n",
+                secret_font.display()
+            ),
+            "canvas 200x120 #0f172a\n  text \"HI\" @center size=24 color=#ffffff font=\"../outside/secret.ttf\"\n"
+                .to_string(),
+            "canvas 200x120 palette(dark)\n  img \"../outside/secret.png\" fit=cover\n".to_string(),
+        ];
+
+        for dsl in &blocked_cases {
+            for tool in ["inspect", "render"] {
+                let mut args = json!({ "dsl": dsl, "base_dir": "." });
+                if tool == "render" {
+                    args["output"] = json!("out.png");
+                }
+                let resp = mcp::handle_request_with_root(
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 99,
+                        "method": "tools/call",
+                        "params": { "name": tool, "arguments": args }
+                    }),
+                    &mut fc,
+                    Some(&root_dir),
+                )
+                .unwrap();
+                assert_eq!(
+                    resp["result"]["isError"], true,
+                    "MCP {tool} --root must reject escaped DSL resource:\n{dsl}\ngot: {resp}"
+                );
+            }
+        }
+
+        // Legitimate resource inside --root must succeed
+        let ok_dsl = "canvas 200x120 #0f172a\n  img \"inside.png\" fit=cover\n  text \"OK\" @center size=24 color=#ffffff\n";
+        let ok_resp = mcp::handle_request_with_root(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": {
+                    "name": "render",
+                    "arguments": { "dsl": ok_dsl, "base_dir": ".", "output": "out.png" }
+                }
+            }),
+            &mut fc,
+            Some(&root_dir),
+        )
+        .unwrap();
+        assert_eq!(ok_resp["result"]["isError"], false, "inside resource should pass: {ok_resp}");
+        assert!(out_file.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn qr_encoder_invariants_finder_patterns_timing_and_limits() {
+        let m = qr::encode("https://github.com/90574/picta").unwrap();
+        let n = m.size;
+        assert!((21..=57).contains(&n) && (n - 17) % 4 == 0, "valid V1..V10 size: {n}");
+        // Verify 7x7 finder outer ring + 3x3 center core at all 3 corners
+        for (ox, oy) in [(0, 0), (n - 7, 0), (0, n - 7)] {
+            for dy in 0..7 {
+                for dx in 0..7 {
+                    let expected = dy == 0 || dy == 6 || dx == 0 || dx == 6 || ((2..=4).contains(&dx) && (2..=4).contains(&dy));
+                    assert_eq!(m.get(ox + dx, oy + dy), expected, "finder mismatch at ({},{})", ox + dx, oy + dy);
+                }
+            }
+        }
+        // Alternating timing patterns along row 6 and col 6
+        for i in 8..(n - 8) {
+            assert_eq!(m.get(i, 6), i % 2 == 0, "horizontal timing mismatch at {i}");
+            assert_eq!(m.get(6, i), i % 2 == 0, "vertical timing mismatch at {i}");
+        }
+        // Always-dark module at (8, n - 8)
+        assert!(m.get(8, n - 8), "dark module must be set");
+        // Empty payload encodes as V1 (21x21); oversized payloads fail cleanly instead of panicking
+        assert_eq!(qr::encode("").unwrap().size, 21);
+        assert!(qr::encode(&"x".repeat(500)).is_err());
+    }
+
+    #[test]
+    fn dsl_parser_rejects_malformed_inputs_with_clear_line_errors() {
+        for (bad, needle) in [
+            ("", "empty"),
+            ("text \"no canvas\" @center\n", "canvas"),
+            ("canvas 0x100 #000\n", "dimensions"),
+            ("canvas 400x200 #000\n\ttext \"tab\" @center\n", "tabs"),
+            ("canvas 400x200 #000\n  text \"unclosed\n", "unclosed"),
+            ("canvas 400x200 #000\n  text \"ok\" bogus_prop=1\n", "unknown"),
+            ("canvas 400x200 #000\n  rect @center w=10 h=10 | nonexistent_filter(1)\n", "unknown filter"),
+        ] {
+            let err = dsl::parse(bad).expect_err(&format!("should fail: {bad:?}"));
+            assert!(
+                err.to_ascii_lowercase().contains(needle),
+                "expected error containing '{needle}', got: {err}"
+            );
+        }
+    }
 }
