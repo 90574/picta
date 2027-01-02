@@ -11,40 +11,17 @@ use tiny_skia::{
     PremultipliedColorU8, RadialGradient, SpreadMode, Stroke, Transform,
 };
 
+use crate::asset::{
+    composite_fg_lum, contrast_ratio, load_rgba_cached, pick_auto_text_color, relative_luminance,
+    resolve_path, BackdropPoint, BackdropStats, TextSample,
+};
 use crate::dsl::{
     Align, Background, BlendKind, BoxProps, Color, Direction, Document, Filter, Fit, Focus,
     FontWeight, FrameKind, MaskShape, NodeKind, SealStyle, TextColor,
 };
 use crate::font::{compute_glyph_offsets, FontCtx, TextStyle};
-use crate::layout::{resolve_path, RectF, ResolvedNode};
-use crate::oracle::Diagnostic;
+use crate::layout::{RectF, ResolvedNode};
 use crate::probe;
-
-#[derive(Debug, Clone, Copy)]
-pub struct BackdropPoint {
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
-    pub lum: f32,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct BackdropStats {
-    pub low: BackdropPoint,
-    pub median: BackdropPoint,
-    pub high: BackdropPoint,
-}
-
-#[derive(Debug, Clone)]
-pub struct TextSample {
-    pub node_id: String,
-    pub size: f32,
-    pub bold: bool,
-    pub effective_alpha: f32,
-    pub worst_ratio: f32,
-    pub worst_fg_lum: f32,
-    pub worst_bg_lum: f32,
-}
 
 struct TextProbeTile {
     fg: Vec<(f32, f32, u8)>,
@@ -91,40 +68,8 @@ pub struct RenderOutput {
     pub text_samples: Vec<TextSample>,
 }
 
-type RgbaCacheMap = HashMap<(PathBuf, u128), Arc<RgbaImage>>;
 type FittedCacheMap = HashMap<(PathBuf, u128, u32, u32, u8, u8), Arc<Pixmap>>;
 type FilteredCacheMap = HashMap<(PathBuf, u128, u32, u32, u8, u8, u32, String), Arc<Pixmap>>;
-
-/// Process-wide mtime-validated decoded RGBA image cache (eliminates repeat JPEG/PNG disk decodes in batch/multi-preset runs).
-/// ponytail: capped at 16 entries with full clear on overflow; replace with LRU if >16 distinct large images per session matter.
-pub fn load_rgba_cached(path: &Path) -> Result<Arc<RgbaImage>, String> {
-    static CACHE: OnceLock<Mutex<RgbaCacheMap>> = OnceLock::new();
-    let mtime = std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let key = (path.to_path_buf(), mtime);
-    let lock = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(map) = lock.lock() {
-        if let Some(hit) = map.get(&key) {
-            return Ok(Arc::clone(hit));
-        }
-    }
-    let img = Arc::new(
-        image::open(path)
-            .map_err(|e| format!("failed to open image '{}': {e}", path.display()))?
-            .to_rgba8(),
-    );
-    if let Ok(mut map) = lock.lock() {
-        if map.len() >= 16 {
-            map.clear();
-        }
-        map.insert(key, Arc::clone(&img));
-    }
-    Ok(img)
-}
 
 /// Cached fitted & premultiplied Pixmap for static `img` nodes (avoids repeat resize & focus crop across batch/autofix passes).
 /// ponytail: capped at 16 entries with full clear on overflow; replace with LRU if >16 distinct fitted sizes per session matter.
@@ -503,13 +448,15 @@ fn paint_node(
         let mut tf = Transform::from_translate(rect.x, rect.y);
         let sx = scale_x * uni_scale;
         let sy = uni_scale;
-        if (sx - 1.0).abs() > 0.005 || (sy - 1.0).abs() > 0.005 {
+        let has_scale = (sx - 1.0).abs() > 0.005 || (sy - 1.0).abs() > 0.005;
+        let has_skew = skew_deg.abs() > 0.01;
+        if has_scale {
             tf = tf
                 .post_translate(-cx, -cy)
                 .post_scale(sx, sy)
                 .post_translate(cx, cy);
         }
-        if skew_deg.abs() > 0.01 {
+        if has_skew {
             let kx = skew_deg.to_radians().tan();
             tf = tf
                 .post_translate(-cx, -cy)
@@ -521,6 +468,29 @@ fn paint_node(
         }
         if tx.abs() > 0.01 || ty.abs() > 0.01 {
             tf = tf.post_translate(tx, ty);
+        }
+        // Snap exact 90/180/270-degree rotations (without scale/skew) onto the integer pixel grid
+        // so thin strokes keep crisp 1:1 coverage instead of half-pixel bilinear blur.
+        let rem90 = rotate_deg.rem_euclid(90.0);
+        let axis_aligned_rot = !has_scale && !has_skew && (rem90 < 0.01 || (90.0 - rem90) < 0.01);
+        if axis_aligned_rot {
+            let snap_unit = |v: f32| {
+                if v.abs() < 1e-4 {
+                    0.0
+                } else if (v - 1.0).abs() < 1e-4 {
+                    1.0
+                } else if (v + 1.0).abs() < 1e-4 {
+                    -1.0
+                } else {
+                    v
+                }
+            };
+            tf.sx = snap_unit(tf.sx);
+            tf.sy = snap_unit(tf.sy);
+            tf.kx = snap_unit(tf.kx);
+            tf.ky = snap_unit(tf.ky);
+            tf.tx = tf.tx.round();
+            tf.ty = tf.ty.round();
         }
         let node_tf = if has_transform {
             tf
@@ -662,7 +632,11 @@ fn paint_node(
             ..PixmapPaint::default()
         };
         if has_transform {
-            paint.quality = FilterQuality::Bilinear;
+            paint.quality = if axis_aligned_rot {
+                FilterQuality::Nearest
+            } else {
+                FilterQuality::Bilinear
+            };
             target.draw_pixmap(0, 0, local.as_ref(), &paint, tf, None);
         } else {
             target.draw_pixmap(
@@ -851,7 +825,14 @@ fn paint_node_inner(
             let ct_col = CtColor::rgba(resolved_color.r, resolved_color.g, resolved_color.b, resolved_color.a);
 
             if *vertical {
-                let shaped_v = font_ctx.shape_vertical(content, ts, Some(h.max(1.0)))?;
+                let shaped_v_owned;
+                let shaped_v = match rnode.shaped_vertical.as_deref() {
+                    Some(v) => v,
+                    None => {
+                        shaped_v_owned = font_ctx.shape_vertical(content, ts, Some(h.max(1.0)))?;
+                        &shaped_v_owned
+                    }
+                };
                 for cell in &shaped_v.cells {
                     if cell.mark {
                         draw_mark_pill(target, x + cell.x, y + cell.y, cell.col_w, cell.cell_h, mark_color);
@@ -932,7 +913,14 @@ fn paint_node_inner(
                 return Ok(());
             }
 
-            let shaped = font_ctx.shape_styled(content, ts, Some(w.max(1.0)))?;
+            let shaped_owned;
+            let shaped = match rnode.shaped_text.as_deref() {
+                Some(s) => s,
+                None => {
+                    shaped_owned = font_ctx.shape_styled(content, ts, Some(w.max(1.0)))?;
+                    &shaped_owned
+                }
+            };
 
             // Paint rounded highlight pills behind `==...==` spans (tagged metadata == 1).
             for run in shaped.buffer.layout_runs() {
@@ -969,7 +957,7 @@ fn paint_node_inner(
             if let Some((stroke_col, stroke_w)) = *stroke {
                 draw_stroked_text(
                     target,
-                    &shaped,
+                    shaped,
                     font_ctx,
                     ox,
                     oy,
@@ -2571,15 +2559,15 @@ fn blur_pixmap_fast(pm: &Pixmap, sigma: f32) -> Result<Pixmap, String> {
 pub fn render_debug_overlay(
     base: &Pixmap,
     nodes: &[ResolvedNode],
-    diagnostics: &[Diagnostic],
+    flags: &[(&str, &str)],
     font_ctx: &mut FontCtx,
 ) -> Pixmap {
     let mut pm = base.clone();
     let mut flagged: HashMap<&str, &str> = HashMap::new();
-    for d in diagnostics {
-        let entry = flagged.entry(d.node.as_str()).or_insert(d.severity);
-        if d.severity == "error" || (d.severity == "warning" && *entry == "hint") {
-            *entry = d.severity;
+    for &(node, severity) in flags {
+        let entry = flagged.entry(node).or_insert(severity);
+        if severity == "error" || (severity == "warning" && *entry == "hint") {
+            *entry = severity;
         }
     }
     draw_debug_nodes(&mut pm, nodes, &flagged, font_ctx);
@@ -2999,35 +2987,6 @@ fn sample_backdrop_stats(
         low: pts[n * 15 / 100],
         median: pts[n / 2],
         high: pts[(n * 85 / 100).min(n - 1)],
-    }
-}
-
-/// Effective WCAG relative luminance of a foreground color (including its alpha & node opacity)
-/// alpha-composited over a backdrop sample point.
-pub fn composite_fg_lum(fg: Color, node_opacity: f32, bg: BackdropPoint) -> f32 {
-    let a = ((fg.a as f32 / 255.0) * node_opacity).clamp(0.0, 1.0);
-    if a >= 0.999 {
-        return relative_luminance(fg.r, fg.g, fg.b);
-    }
-    let r = (fg.r as f32 * a + bg.r as f32 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
-    let g = (fg.g as f32 * a + bg.g as f32 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
-    let b = (fg.b as f32 * a + bg.b as f32 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
-    relative_luminance(r, g, b)
-}
-
-pub fn contrast_ratio(l1: f32, l2: f32) -> f32 {
-    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
-    (hi + 0.05) / (lo + 0.05)
-}
-
-pub fn pick_auto_text_color(backdrop_lum: f32) -> Color {
-    let dark = Color { r: 15, g: 23, b: 42, a: 255 }; // #0f172a
-    let white_ratio = contrast_ratio(1.0, backdrop_lum);
-    let dark_ratio = contrast_ratio(relative_luminance(dark.r, dark.g, dark.b), backdrop_lum);
-    if white_ratio >= dark_ratio {
-        Color::WHITE
-    } else {
-        dark
     }
 }
 
@@ -3499,18 +3458,6 @@ fn evaluate_text_probes(pixmap: &Pixmap, probes: &[TextProbe]) -> Vec<TextSample
         }
     }
     out
-}
-
-pub fn relative_luminance(r: u8, g: u8, b: u8) -> f32 {
-    fn chan(v: u8) -> f32 {
-        let s = v as f32 / 255.0;
-        if s <= 0.03928 {
-            s / 12.92
-        } else {
-            ((s + 0.055) / 1.055).powf(2.4)
-        }
-    }
-    0.2126 * chan(r) + 0.7152 * chan(g) + 0.0722 * chan(b)
 }
 
 fn apply_motion_blur(pm: &mut Pixmap, angle_deg: f32, dist: f32) -> Result<(), String> {

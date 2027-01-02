@@ -286,7 +286,6 @@ impl FontCtx {
         }
     }
 
-    #[cfg(test)]
     pub fn new_fallback_only() -> Self {
         let mut db = cosmic_text::fontdb::Database::new();
         #[cfg(feature = "bundled-fallback-font")]
@@ -785,6 +784,12 @@ impl FontCtx {
         }
 
         Ok(ShapedVertical { cells, width: total_w, height: total_h, missing_glyphs: missing })
+    }
+}
+
+impl Default for FontCtx {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

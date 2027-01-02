@@ -6,7 +6,7 @@ use tiny_skia::{Color as SkColor, FillRule, Paint, PathBuilder, Pixmap, PixmapPa
 
 use crate::dsl::{Align, Color, Document, Filter, Node, NodeKind};
 use crate::font::FontCtx;
-use crate::oracle::Report;
+use crate::oracle::{AutofixAction, Report};
 use crate::render;
 
 /// Extract top-level `let key = value` declarations, split multi-page documents on `---`
@@ -111,64 +111,59 @@ pub fn substitute_vars(input: &str, vars: &HashMap<String, String>) -> Result<St
     Ok(out)
 }
 
-/// Apply deterministic safe AST fixes based on Visual Oracle diagnostics.
+/// Apply deterministic safe AST fixes based on typed Visual Oracle remediation actions.
 /// Returns human-readable descriptions of every applied mutation.
 pub fn apply_autofix(doc: &mut Document, report: &Report) -> Vec<String> {
     let mut applied = Vec::new();
     for d in &report.diagnostics {
-        match d.rule {
-            "clipping" => {
-                let suggested = parse_suggested_size(&d.fix);
-                if let Some(node) = find_node_mut(&mut doc.children, &d.node) {
-                    if let NodeKind::Text { size, fit, .. } = &mut node.kind {
-                        if let Some(sz) = suggested {
-                            if sz < *size - 0.5 {
-                                *size = sz;
-                                applied.push(format!("{}: size={:.0}", d.node, sz));
-                                continue;
-                            }
-                        }
-                        if !*fit {
-                            *fit = true;
-                            applied.push(format!("{}: +fit", d.node));
-                        }
+        let Some(action) = d.autofix else {
+            continue;
+        };
+        let Some(node) = find_node_mut(&mut doc.children, &d.node) else {
+            continue;
+        };
+        match action {
+            AutofixAction::SetTextSize(sz) => {
+                if let NodeKind::Text { size, fit, .. } = &mut node.kind {
+                    if sz < *size - 0.5 {
+                        *size = sz;
+                        applied.push(format!("{}: size={:.0}", d.node, sz));
+                    } else if !*fit {
+                        *fit = true;
+                        applied.push(format!("{}: +fit", d.node));
                     }
                 }
             }
-            "text_contrast" => {
-                if let Some(node) = find_node_mut(&mut doc.children, &d.node) {
-                    let has_scrim = node
-                        .common
-                        .filters
-                        .iter()
-                        .any(|f| matches!(f, Filter::Scrim(_)));
-                    if !has_scrim {
-                        node.common.filters.push(Filter::Scrim(None));
-                        applied.push(format!("{}: +scrim(auto)", d.node));
+            AutofixAction::EnableTextFit => {
+                if let NodeKind::Text { fit, .. } = &mut node.kind {
+                    if !*fit {
+                        *fit = true;
+                        applied.push(format!("{}: +fit", d.node));
                     }
                 }
             }
-            "orphan_line" => {
-                if let Some(node) = find_node_mut(&mut doc.children, &d.node) {
-                    if let NodeKind::Text { balance, .. } = &mut node.kind {
-                        if !*balance {
-                            *balance = true;
-                            applied.push(format!("{}: +balance", d.node));
-                        }
+            AutofixAction::AddAutoScrim => {
+                let has_scrim = node
+                    .common
+                    .filters
+                    .iter()
+                    .any(|f| matches!(f, Filter::Scrim(_)));
+                if !has_scrim {
+                    node.common.filters.push(Filter::Scrim(None));
+                    applied.push(format!("{}: +scrim(auto)", d.node));
+                }
+            }
+            AutofixAction::EnableBalance => {
+                if let NodeKind::Text { balance, .. } = &mut node.kind {
+                    if !*balance {
+                        *balance = true;
+                        applied.push(format!("{}: +balance", d.node));
                     }
                 }
             }
-            _ => {}
         }
     }
     applied
-}
-
-fn parse_suggested_size(fix: &str) -> Option<f32> {
-    let idx = fix.find("size=")?;
-    let rest = &fix[idx + 5..];
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
-    digits.parse::<f32>().ok().filter(|&v| v >= 6.0)
 }
 
 fn find_node_mut<'a>(nodes: &'a mut [Node], id: &str) -> Option<&'a mut Node> {

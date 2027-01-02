@@ -4,12 +4,12 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use crate::asset::resolve_path;
 use crate::dsl;
+use crate::engine::{execute_dsl, execute_tweak, RunOptions};
 use crate::font::FontCtx;
-use crate::layout::resolve_path;
 use crate::probe;
-use crate::workflow::{self, TweakOp};
-use crate::{execute_dsl, RunOptions};
+use crate::workflow::TweakOp;
 
 /// Run synchronous stdio JSON-RPC 2.0 MCP server (4 minimal tools: `render`, `inspect`, `probe`, `tweak`).
 /// When `root` is provided (`--root <dir>`), all read/write paths are sandboxed inside `root`.
@@ -52,7 +52,6 @@ pub fn serve_stdio(font_ctx: &mut FontCtx, root: Option<&Path>) -> Result<(), St
     Ok(())
 }
 
-#[cfg(test)]
 pub fn handle_request(req: &Value, font_ctx: &mut FontCtx) -> Option<Value> {
     handle_request_with_root(req, font_ctx, None)
 }
@@ -385,25 +384,26 @@ fn call_tool(params: &Value, font_ctx: &mut FontCtx, root: Option<&Path>) -> Val
                     let safe_base = guard_path(Path::new(base), root);
                     let safe_out = output.map(|o| guard_path(Path::new(o), root)).transpose();
                     match (safe_base, safe_out) {
-                        (Ok(b), Ok(o)) => workflow::apply_tweaks(src, &ops).and_then(|(patched, changes)| {
-                            let rep = execute_dsl(
-                                &patched,
-                                &b,
-                                font_ctx,
-                                RunOptions {
-                                    output: o.as_deref(),
-                                    include_nodes: true,
-                                    strict,
-                                    size_override,
-                                    ..RunOptions::default()
-                                },
-                            )?;
-                            Ok(json!({
+                        (Ok(b), Ok(o)) => execute_tweak(
+                            src,
+                            &ops,
+                            &b,
+                            font_ctx,
+                            RunOptions {
+                                output: o.as_deref(),
+                                include_nodes: true,
+                                strict,
+                                size_override,
+                                ..RunOptions::default()
+                            },
+                        )
+                        .map(|(patched, changes, rep)| {
+                            json!({
                                 "dsl": patched,
                                 "changes": changes,
                                 "report": rep,
                             })
-                            .to_string())
+                            .to_string()
                         }),
                         (Err(e), _) | (_, Err(e)) => Err(e),
                     }

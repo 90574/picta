@@ -4,9 +4,8 @@ use std::path::Path;
 use image::{imageops::FilterType, RgbaImage};
 use serde::Serialize;
 
+use crate::asset::{contrast_ratio, load_rgba_cached, relative_luminance, resolve_path};
 use crate::dsl::Focus;
-use crate::layout::resolve_path;
-use crate::render::relative_luminance;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PaletteInfo {
@@ -49,9 +48,7 @@ pub fn probe_image(path: &Path) -> Result<ProbeReport, String> {
 }
 
 pub fn probe_image_with_scaffold(path: &Path, scaffold_style: Option<&str>) -> Result<ProbeReport, String> {
-    let img = image::open(path)
-        .map_err(|e| format!("failed to open image '{}': {e}", path.display()))?
-        .to_rgba8();
+    let img = load_rgba_cached(path)?;
     let mut rep = analyze_rgba(&img);
     if let Some(style) = scaffold_style {
         let img_ref = path.display().to_string();
@@ -202,7 +199,7 @@ pub fn build_scaffold(img: &RgbaImage, rep: &ProbeReport, img_ref: &str) -> (&'s
     let dom_lum = relative_luminance(dom[0], dom[1], dom[2]);
     let raw_acc = parse_hex_rgb(&rep.palette.accent).unwrap_or(dom);
     let raw_acc_lum = relative_luminance(raw_acc[0], raw_acc[1], raw_acc[2]);
-    let acc_hex = if crate::render::contrast_ratio(raw_acc_lum, dom_lum) >= 4.5 {
+    let acc_hex = if contrast_ratio(raw_acc_lum, dom_lum) >= 4.5 {
         rep.palette.accent.clone()
     } else if text_on_dom == "#ffffff" {
         "#38bdf8".to_string()

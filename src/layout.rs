@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::Serialize;
 use taffy::prelude::*;
 
+use crate::asset::{load_rgba_cached, resolve_path};
 use crate::dsl::{Align, Anchor, BoxProps, Dim, Document, Edges, Fit, Justify, Node, NodeKind};
-use crate::font::{FontCtx, TextMetrics, TextStyle};
+use crate::font::{FontCtx, ShapedText, ShapedVertical, TextMetrics, TextStyle};
 use crate::probe::EnergyMap;
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -30,7 +32,7 @@ impl RectF {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ResolvedNode {
     pub id: String,
     pub kind_name: &'static str,
@@ -41,6 +43,8 @@ pub struct ResolvedNode {
     pub missing_glyphs: Vec<char>,
     pub natural_img_size: Option<(u32, u32)>,
     pub text_metrics: Option<TextMetrics>,
+    pub shaped_text: Option<Arc<ShapedText>>,
+    pub shaped_vertical: Option<Arc<ShapedVertical>>,
     pub node: Node,
     pub children: Vec<ResolvedNode>,
 }
@@ -198,7 +202,7 @@ fn build_backdrop_energy(
     }
     let (src, focus) = bg_img?;
     let path = resolve_path(base_dir, src);
-    let img = crate::render::load_rgba_cached(&path).ok()?;
+    let img = load_rgba_cached(&path).ok()?;
     Some(EnergyMap::from_image_cover(
         &img,
         container_rect.w.round().max(1.0) as u32,
@@ -224,15 +228,6 @@ fn preload_img_dims(
         preload_img_dims(&n.children, base_dir, out)?;
     }
     Ok(())
-}
-
-pub fn resolve_path(base_dir: &Path, src: &str) -> std::path::PathBuf {
-    let p = Path::new(src);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        base_dir.join(p)
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -558,6 +553,8 @@ fn resolve_single_node(
         missing_glyphs: Vec::new(),
         natural_img_size,
         text_metrics: None,
+        shaped_text: None,
+        shaped_vertical: None,
         node: node.clone(),
         children: Vec::new(),
     })
@@ -790,7 +787,7 @@ fn extract_resolved(
     };
 
     let mut node_clone = node.clone();
-    let (missing_glyphs, text_metrics) = if let NodeKind::Text {
+    let (missing_glyphs, text_metrics, shaped_text, shaped_vertical) = if let NodeKind::Text {
         content,
         size,
         min_size,
@@ -826,26 +823,36 @@ fn extract_resolved(
             pangu: *pangu,
         };
         if *vertical {
-            match font_ctx.shape_vertical(content, ts, cap_h) {
-                Ok(v) => (v.missing_glyphs, None),
-                Err(_) => (Vec::new(), None),
+            match font_ctx.shape_vertical(content, ts, cap_h.or(Some(rect.h.max(1.0)))) {
+                Ok(v) => (v.missing_glyphs.clone(), None, None, Some(Arc::new(v))),
+                Err(_) => (Vec::new(), None, None, None),
             }
         } else if *fit {
             match font_ctx.fit_size_styled(content, ts, *min_size, Some(rect.w.max(1.0)), cap_h) {
                 Ok((fitted_sz, shaped)) => {
                     *size = fitted_sz;
-                    (shaped.missing_glyphs, Some(shaped.metrics))
+                    (
+                        shaped.missing_glyphs.clone(),
+                        Some(shaped.metrics.clone()),
+                        Some(Arc::new(shaped)),
+                        None,
+                    )
                 }
-                Err(_) => (Vec::new(), None),
+                Err(_) => (Vec::new(), None, None, None),
             }
         } else {
             match font_ctx.shape_styled(content, ts, Some(rect.w.max(1.0))) {
-                Ok(s) => (s.missing_glyphs, Some(s.metrics)),
-                Err(_) => (Vec::new(), None),
+                Ok(s) => (
+                    s.missing_glyphs.clone(),
+                    Some(s.metrics.clone()),
+                    Some(Arc::new(s)),
+                    None,
+                ),
+                Err(_) => (Vec::new(), None, None, None),
             }
         }
     } else {
-        (Vec::new(), None)
+        (Vec::new(), None, None, None)
     };
 
     let child_group = *group_counter;
@@ -940,6 +947,8 @@ fn extract_resolved(
         missing_glyphs,
         natural_img_size,
         text_metrics,
+        shaped_text,
+        shaped_vertical,
         node: node_clone,
         children,
     })

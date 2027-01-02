@@ -3,10 +3,18 @@ use std::collections::HashMap;
 use serde::Serialize;
 use tiny_skia::Pixmap;
 
+use crate::asset::{contrast_ratio, relative_luminance, TextSample};
 use crate::dsl::{Color, Fit, FontWeight, NodeKind};
 use crate::font::{FontCtx, TextStyle};
 use crate::layout::{RectF, ResolvedNode};
-use crate::render::{contrast_ratio, relative_luminance, TextSample};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AutofixAction {
+    SetTextSize(f32),
+    EnableTextFit,
+    AddAutoScrim,
+    EnableBalance,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Diagnostic {
@@ -15,6 +23,28 @@ pub struct Diagnostic {
     pub severity: &'static str,
     pub detail: String,
     pub fix: String,
+    #[serde(skip)]
+    pub autofix: Option<AutofixAction>,
+}
+
+impl Diagnostic {
+    fn new(
+        node: impl Into<String>,
+        rule: &'static str,
+        severity: &'static str,
+        detail: impl Into<String>,
+        fix: impl Into<String>,
+        autofix: Option<AutofixAction>,
+    ) -> Self {
+        Self {
+            node: node.into(),
+            rule,
+            severity,
+            detail: detail.into(),
+            fix: fix.into(),
+            autofix,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -72,13 +102,14 @@ pub fn inspect(
     for n in &flat {
         if !n.missing_glyphs.is_empty() {
             let sample: String = n.missing_glyphs.iter().take(6).collect();
-            diags.push(Diagnostic {
-                node: n.id.clone(),
-                rule: "missing_glyph",
-                severity: "error",
-                detail: format!("{} glyph(s) unresolved: '{}'", n.missing_glyphs.len(), sample),
-                fix: "Set font=\"path/to/font.ttf\" or an installed family covering these characters.".into(),
-            });
+            diags.push(Diagnostic::new(
+                n.id.clone(),
+                "missing_glyph",
+                "error",
+                format!("{} glyph(s) unresolved: '{}'", n.missing_glyphs.len(), sample),
+                "Set font=\"path/to/font.ttf\" or an installed family covering these characters.",
+                None,
+            ));
         }
 
         // Aesthetic: upscale_blur normalized by export `--scale` so Retina 2x exports don't false-warn.
@@ -93,22 +124,23 @@ pub fn inspect(
                     Fit::Contain => sx.min(sy),
                 };
                 if scale > 1.5 {
-                    diags.push(Diagnostic {
-                        node: n.id.clone(),
-                        rule: "upscale_blur",
-                        severity: aesthetic_sev,
-                        detail: format!(
+                    diags.push(Diagnostic::new(
+                        n.id.clone(),
+                        "upscale_blur",
+                        aesthetic_sev,
+                        format!(
                             "Upscaled {:.2}x ({}x{} -> {:.0}x{:.0})",
                             scale, nw, nh, logical_w, logical_h
                         ),
-                        fix: format!(
+                        format!(
                             "Limit display size to <={:.0}x{:.0} or supply a >={:.0}x{:.0} source image.",
                             nw as f32 * 1.5,
                             nh as f32 * 1.5,
                             logical_w.ceil(),
                             logical_h.ceil()
                         ),
-                    });
+                        None,
+                    ));
                 }
             }
         }
@@ -134,15 +166,21 @@ pub fn inspect(
         let mut clipped = false;
         if !overflow.is_empty() {
             clipped = true;
-            let fix = suggest_clipping_fix(n, canvas_rect, font_ctx)
-                .unwrap_or_else(|| "Reduce size/font-size, add max-w, or increase margin.".into());
-            diags.push(Diagnostic {
-                node: n.id.clone(),
-                rule: "clipping",
-                severity: "warning",
-                detail: format!("Out of canvas bounds ({})", overflow.join(", ")),
+            let (fix, autofix) = match suggest_clipping_fix(n, canvas_rect, font_ctx) {
+                Some((sz, msg)) => (msg, Some(AutofixAction::SetTextSize(sz))),
+                None => (
+                    "Reduce size/font-size, add max-w, or increase margin.".into(),
+                    matches!(n.node.kind, NodeKind::Text { .. }).then_some(AutofixAction::EnableTextFit),
+                ),
+            };
+            diags.push(Diagnostic::new(
+                n.id.clone(),
+                "clipping",
+                "warning",
+                format!("Out of canvas bounds ({})", overflow.join(", ")),
                 fix,
-            });
+                autofix,
+            ));
         } else if let Some(pb) = n.parent_bounds {
             let mut po = Vec::new();
             if r.x < pb.x - 1.0 {
@@ -159,15 +197,21 @@ pub fn inspect(
             }
             if !po.is_empty() {
                 clipped = true;
-                let fix = suggest_clipping_fix(n, pb, font_ctx)
-                    .unwrap_or_else(|| "Widen parent container, reduce child size, or allow wrapping.".into());
-                diags.push(Diagnostic {
-                    node: n.id.clone(),
-                    rule: "clipping",
-                    severity: "warning",
-                    detail: format!("Overflows parent container ({})", po.join(", ")),
+                let (fix, autofix) = match suggest_clipping_fix(n, pb, font_ctx) {
+                    Some((sz, msg)) => (msg, Some(AutofixAction::SetTextSize(sz))),
+                    None => (
+                        "Widen parent container, reduce child size, or allow wrapping.".into(),
+                        matches!(n.node.kind, NodeKind::Text { .. }).then_some(AutofixAction::EnableTextFit),
+                    ),
+                };
+                diags.push(Diagnostic::new(
+                    n.id.clone(),
+                    "clipping",
+                    "warning",
+                    format!("Overflows parent container ({})", po.join(", ")),
                     fix,
-                });
+                    autofix,
+                ));
             }
         }
 
@@ -186,17 +230,18 @@ pub fn inspect(
                             .any(|c| ('\u{2E80}'..='\u{9FFF}').contains(&c) || ('\u{F900}'..='\u{FAFF}').contains(&c));
                         let short_latin = !trimmed.contains(char::is_whitespace) && non_ws <= 4;
                         if ratio < 0.28 && ((has_cjk && non_ws <= 2) || (!has_cjk && short_latin)) {
-                            diags.push(Diagnostic {
-                                node: n.id.clone(),
-                                rule: "orphan_line",
-                                severity: aesthetic_sev,
-                                detail: format!(
+                            diags.push(Diagnostic::new(
+                                n.id.clone(),
+                                "orphan_line",
+                                aesthetic_sev,
+                                format!(
                                     "Last line '{}' is only {:.0}% of max line width",
                                     trimmed,
                                     ratio * 100.0
                                 ),
-                                fix: "Add 'balance' to this text node to even out line lengths.".into(),
-                            });
+                                "Add 'balance' to this text node to even out line lengths.",
+                                Some(AutofixAction::EnableBalance),
+                            ));
                         }
                     }
                 }
@@ -213,20 +258,21 @@ pub fn inspect(
                 if let Some(&(dist, edge)) = edges.iter().min_by(|a, b| a.0.total_cmp(&b.0)) {
                     if dist < min_edge_margin {
                         let delta = (min_edge_margin - dist).ceil().max(1.0);
-                        diags.push(Diagnostic {
-                            node: n.id.clone(),
-                            rule: "tight_edge",
-                            severity: aesthetic_sev,
-                            detail: format!(
+                        diags.push(Diagnostic::new(
+                            n.id.clone(),
+                            "tight_edge",
+                            aesthetic_sev,
+                            format!(
                                 "Text is only {:.0}px from {edge} canvas edge (< {:.0}px)",
                                 dist, min_edge_margin
                             ),
-                            fix: format!(
+                            format!(
                                 "Increase margin/pad by +{:.0}px (to >={:.0}px from {edge} edge).",
                                 delta,
                                 min_edge_margin.ceil()
                             ),
-                        });
+                            None,
+                        ));
                     }
                 }
             }
@@ -241,21 +287,22 @@ pub fn inspect(
         let all_same_weight = fg_texts.iter().all(|(_, w)| *w == first_w);
         if min_sz > 0.0 && (max_sz / min_sz) < 1.25 && all_same_weight {
             let suggested = (min_sz * 1.5).round();
-            diags.push(Diagnostic {
-                node: "canvas".into(),
-                rule: "flat_hierarchy",
-                severity: aesthetic_sev,
-                detail: format!(
+            diags.push(Diagnostic::new(
+                "canvas",
+                "flat_hierarchy",
+                aesthetic_sev,
+                format!(
                     "All {} text nodes have similar size ({:.0}..{:.0}px) and identical weight",
                     fg_texts.len(),
                     min_sz,
                     max_sz
                 ),
-                fix: format!(
+                format!(
                     "Differentiate headline vs body (e.g. headline size>={:.0} or add 'bold').",
                     suggested
                 ),
-            });
+                None,
+            ));
         }
     }
 
@@ -282,16 +329,17 @@ pub fn inspect(
                 if area > 4.0 {
                     let sep_x = (a.rect.right() - b.rect.x).min(b.rect.right() - a.rect.x).max(0.0).ceil();
                     let sep_y = (a.rect.bottom() - b.rect.y).min(b.rect.bottom() - a.rect.y).max(0.0).ceil();
-                    diags.push(Diagnostic {
-                        node: b.id.clone(),
-                        rule: "overlap",
-                        severity: "warning",
-                        detail: format!("Overlaps sibling '{}' by {:.0}px²", a.id, area),
-                        fix: format!(
+                    diags.push(Diagnostic::new(
+                        b.id.clone(),
+                        "overlap",
+                        "warning",
+                        format!("Overlaps sibling '{}' by {:.0}px²", a.id, area),
+                        format!(
                             "Shift '{}' by +{:.0}px vertically or +{:.0}px horizontally, use @auto, or wrap in col/row with gap.",
                             b.id, sep_y, sep_x
                         ),
-                    });
+                        None,
+                    ));
                 }
             }
         }
@@ -313,13 +361,14 @@ pub fn inspect(
             } else {
                 format!("Contrast {:.2}:1 < {:.1}:1", ts.worst_ratio, min_ratio)
             };
-            diags.push(Diagnostic {
-                node: ts.node_id.clone(),
-                rule: "text_contrast",
-                severity: "warning",
+            diags.push(Diagnostic::new(
+                ts.node_id.clone(),
+                "text_contrast",
+                "warning",
                 detail,
                 fix,
-            });
+                Some(AutofixAction::AddAutoScrim),
+            ));
         }
     }
 
@@ -363,7 +412,7 @@ pub fn inspect(
     }
 }
 
-fn suggest_clipping_fix(n: &ResolvedNode, bounds: RectF, font_ctx: &mut FontCtx) -> Option<String> {
+fn suggest_clipping_fix(n: &ResolvedNode, bounds: RectF, font_ctx: &mut FontCtx) -> Option<(f32, String)> {
     let NodeKind::Text {
         content,
         size,
@@ -409,7 +458,8 @@ fn suggest_clipping_fix(n: &ResolvedNode, bounds: RectF, font_ctx: &mut FontCtx)
         )
         .ok()?;
     if fitted < *size - 0.5 {
-        Some(format!("Set size={:.0} (or add 'fit') to stay inside bounds.", fitted))
+        let rounded = fitted.floor().max(6.0);
+        Some((rounded, format!("Set size={:.0} (or add 'fit') to stay inside bounds.", fitted)))
     } else {
         None
     }
@@ -552,38 +602,41 @@ fn check_anti_slop(
     walk(nodes, 0, cw, ch, &mut pill_count, &mut box_in_box_nodes, &mut occ);
 
     if let Some((node_id, count)) = box_in_box_nodes.into_iter().next() {
-        diags.push(Diagnostic {
-            node: node_id,
-            rule: "box_in_box",
-            severity: sev,
-            detail: format!("Nested box-in-box framing ({count} nested/inner framed containers)"),
-            fix: "Remove outer card bg/border or inner badge boxes; use open negative space, hairlines, and typography scale instead.".into(),
-        });
+        diags.push(Diagnostic::new(
+            node_id,
+            "box_in_box",
+            sev,
+            format!("Nested box-in-box framing ({count} nested/inner framed containers)"),
+            "Remove outer card bg/border or inner badge boxes; use open negative space, hairlines, and typography scale instead.",
+            None,
+        ));
     }
 
     if pill_count >= 3 {
-        diags.push(Diagnostic {
-            node: "canvas".into(),
-            rule: "pill_overload",
-            severity: sev,
-            detail: format!("{pill_count} rounded pill badges create template clutter"),
-            fix: "Replace pill badges with plain wide-tracked small text (size=10..12 tracking=2.5) and a 1px hairline.".into(),
-        });
+        diags.push(Diagnostic::new(
+            "canvas",
+            "pill_overload",
+            sev,
+            format!("{pill_count} rounded pill badges create template clutter"),
+            "Replace pill badges with plain wide-tracked small text (size=10..12 tracking=2.5) and a 1px hairline.",
+            None,
+        ));
     }
 
     let filled = occ.iter().filter(|&&b| b).count();
     let coverage = filled as f32 / (64.0 * 64.0);
     if coverage > 0.68 {
-        diags.push(Diagnostic {
-            node: "canvas".into(),
-            rule: "low_whitespace",
-            severity: sev,
-            detail: format!(
+        diags.push(Diagnostic::new(
+            "canvas",
+            "low_whitespace",
+            sev,
+            format!(
                 "Foreground elements cover {:.0}% of canvas (> 68%), leaving little breathing room",
                 coverage * 100.0
             ),
-            fix: "Remove unnecessary card backgrounds or widen canvas margins to preserve >=32% open negative space.".into(),
-        });
+            "Remove unnecessary card backgrounds or widen canvas margins to preserve >=32% open negative space.",
+            None,
+        ));
     }
 }
 
@@ -614,21 +667,23 @@ fn check_blank_or_alpha(pm: &Pixmap, diags: &mut Vec<Diagnostic>) {
 
     let pct_transparent = transparent as f32 / pixels.len() as f32;
     if pct_transparent > 0.99 {
-        diags.push(Diagnostic {
-            node: "canvas".into(),
-            rule: "blank_or_alpha",
-            severity: "error",
-            detail: format!("{:.1}% of canvas is fully transparent", pct_transparent * 100.0),
-            fix: "Set a canvas #bg color or verify child nodes have non-zero size and opacity.".into(),
-        });
+        diags.push(Diagnostic::new(
+            "canvas",
+            "blank_or_alpha",
+            "error",
+            format!("{:.1}% of canvas is fully transparent", pct_transparent * 100.0),
+            "Set a canvas #bg color or verify child nodes have non-zero size and opacity.",
+            None,
+        ));
     } else if (max_r - min_r) < 2 && (max_g - min_g) < 2 && (max_b - min_b) < 2 {
-        diags.push(Diagnostic {
-            node: "canvas".into(),
-            rule: "blank_or_alpha",
-            severity: "error",
-            detail: "Rendered image is a single solid color (zero visual variance)".into(),
-            fix: "Check that foreground nodes are visible and distinct from the canvas background.".into(),
-        });
+        diags.push(Diagnostic::new(
+            "canvas",
+            "blank_or_alpha",
+            "error",
+            "Rendered image is a single solid color (zero visual variance)",
+            "Check that foreground nodes are visible and distinct from the canvas background.",
+            None,
+        ));
     }
 }
 

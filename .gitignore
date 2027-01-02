@@ -8,3 +8,4 @@
 !examples/*.jpg
 !examples/assets/*.jpg
 .DS_Store
+.archify/
