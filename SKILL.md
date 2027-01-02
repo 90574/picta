@@ -1,6 +1,6 @@
 ---
 name: picta
-description: Create 2D graphics, OG cards, posters, banners, feature grids, and filtered image composites using Picta — a single-binary pure-Rust layout engine with smart composition (`focus=auto`, `@auto*`), typography (`balance`, inline `**accent**`/`==mark==`), visual polish (`grad`, `fade`, `glass`, `shadow`, `grain`), one-turn constraint guarantees (`color=auto`, `fit`, `scrim(auto)`), and a deterministic Aesthetic & Visual Oracle. Use when asked to generate or compose 2D images, cards, covers, thumbnails, or analyze existing photos for safe text placement & palettes via CLI (`picta`) or MCP (`render`/`inspect`/`probe`).
+description: Create 2D graphics, editorial posters, banners, multi-page decks, filtered darkroom composites, and multi-scene motion videos using Picta — a single-binary pure-Rust layout, rendering & motion engine with smart composition (`focus=auto`, `@auto*`), mixed CJK/Latin & Mojikumi typography (`balance`, `vertical`, inline `**accent**`/`==mark==`), Oklab darkroom & 1:1 `fill_img(..., canvas)` clipping, pure-Rust `picta animate` timelines (springs, shutter motion blur, storyboards, MP4/GIF), one-turn constraint guarantees (`color=auto`, `fit`, `scrim(auto)`), and a 14-rule Aesthetic & Visual Oracle. Use when asked to generate or compose 2D images, posters, covers, motion clips, or analyze existing photos via CLI (`picta`) or MCP (`render`/`inspect`/`probe`/`tweak`).
 ---
 
 # Picta — AI Agent Quick Reference
@@ -128,29 +128,49 @@ canvas poster palette(light)
   text "2026.12.19 · 小樽" @bottom-left margin=48,68 size=14 weight=light tracking=1.6 color=#f4f6f7
 ```
 
-### OG / Feature Card
+### Darkroom Chromatic Aperture (1:1 Canvas Clipping)
 ```text
-canvas 1200x630 #0b1120
-  col @center w=1060 pad=24 gap=24
-    row w=100% justify=between align=center
-      text "Release v1.0" size=48 color=#ffffff bold
-      rect bg=#38bdf8 r=999 pad=6,16
-        text "NEW" size=18 color=#0f172a bold
-    row w=100% gap=20
-      col grow bg=#1e293b r=16 pad=24 gap=10 border=#334155:1
-        text "Fast" size=26 color=#38bdf8 bold
-        text "Single native binary, zero external runtime." size=18 color=#cbd5e1
-      col grow bg=#1e293b r=16 pad=24 gap=10 border=#334155:1
-        text "Verified" size=26 color=#34d399 bold
-        text "Deterministic WCAG, clipping, and overlap oracle." size=18 color=#cbd5e1
+canvas 1200x675 #0c0d10
+  img "photo.jpg" fit=cover focus=auto | grayscale() | exposure(-0.24) | contrast(1.18) | vignette(0.30)
+  rect @center w=388 h=540 bg=#ffffff | fill_img("photo.jpg", canvas, auto) | exposure(0.24) | saturate(1.48) | contrast(1.14) | sharpen(0.42)
+  rect @center w=388 h=540 border=#ffffff4a:1 decorative
+  col @top-left margin=88,52 w=310 gap=14
+    text "暗房\n显影窗" size=48 serif weight=light tracking=2.5 line-height=1.2 color=#f5f3ee
+    text "1:1 画布对齐剪贴蒙版，在银盐黑白底片上直接裁出一道彩色显影光窗。" size=14 weight=light line-height=1.65 color=#d4d4d8
+  adjust | levels(0.01, 1.0, 0.99) | grain(0.015)
 ```
 
-### Blurred Photo Backdrop Poster
+### Multi-Scene Motion Timeline (`picta animate`)
 ```text
-canvas 1200x630 #0f172a
-  img "bg.jpg" fit=cover | blur(10) | dim(0.5)
-  col @center w=920 pad=40 gap=16 align=center bg=#0f172acc r=24 border=#ffffff22:1
-    text "Headline Title" size=60 color=#ffffff bold align=center
-    text "Readable subtitle with guaranteed contrast." size=24 color=#cbd5e1 align=center
-  img "logo.png" @bottom-right margin=24 w=96 | round(16)
+timeline 1280x720 fps=30 shutter=0.5 samples=4
+  scene 1.8s camera=ken-burns(1.00->1.06, -12, 0)
+    img "assets/arch_light.jpg" fit=cover | fade(left, 0.56, #14121099)
+    col @left margin=64 w=520 gap=14 stagger=0.12
+      rect w=36 h=2 bg=#d6b888 in=0.10..1.80 anim=wipe-right ease=expo-out
+      text "光影成诗\nMotion in Rust" size=52 serif weight=light color=#f8f6f2 in=0.22..1.80 anim=rise ease=spring(240,18)
+  scene 1.8s transition=slide-left(0.35s) camera=zoom(1.00->1.05)
+    img "assets/f1_night_rain.jpg" fit=cover focus=bottom | fade(top, 0.44, #090d14a8)
+    col @top-left margin=48,64 gap=8 stagger=0.10
+      text "PURE-RUST ENGINE" size=11 weight=medium tracking=3 color=#ef4444 in=0.15..1.80 anim=fade
+      text "338 KM/H\nZERO BROWSER" size=48 bold line-height=1.06 color=#f8fafc in=0.25..1.80 anim=rise ease=spring(280,22)
+```
+
+### Editorial Feature Grid (Anti-Slop Print Layout)
+```text
+canvas 1200x675 grad(#f6f3ec, #ebe5d8, 160)
+  col @fill pad=56,64 justify=between
+    col gap=12 max-w=780
+      text "PICTA · COMPOSITION ENGINE" size=11 weight=medium tracking=3 color=#6b6459
+      text "Deterministic layout, verified in pixels." size=48 serif weight=light line-height=1.15 color=#181614
+    rect w=100% h=1 bg=#18161422 decorative
+    row w=100% gap=44 align=start
+      col grow gap=10
+        text "01 · FLEXBOX" size=12 weight=medium tracking=2.4 color=#8c4a2f
+        text "Single-binary Rust layout without a headless browser." size=16 weight=light line-height=1.55 color=#3b3630
+      col grow gap=10
+        text "02 · OKLAB" size=12 weight=medium tracking=2.4 color=#8c4a2f
+        text "Perceptual gradients, filmic grading, and 1:1 canvas clipping." size=16 weight=light line-height=1.55 color=#3b3630
+      col grow gap=10
+        text "03 · ORACLE" size=12 weight=medium tracking=2.4 color=#8c4a2f
+        text "Fourteen deterministic pixel, WCAG, and hierarchy checks." size=16 weight=light line-height=1.55 color=#3b3630
 ```

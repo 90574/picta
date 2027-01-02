@@ -8,7 +8,7 @@ Instead of wrapping ImageMagick or Chromium, Picta compiles a compact indent+pip
 
 ## 1. Design Principles
 
-1. **Zero external runtime**: Single native binary (~3.0 MiB), <30 ms cold start, deterministic across macOS/Linux/Windows. No ImageMagick, no headless browser.
+1. **Zero external runtime**: Single native binary (~3.3 MiB), <30 ms cold start, deterministic across macOS/Linux/Windows. No ImageMagick, no headless browser.
 2. **Token-minimal DSL**: Indented blocks for `col`/`row` Flexbox containers, inline `|` pipes for filters, `@anchor` for overlays. No manual pixel arithmetic.
 3. **Deterministic layout**: Delegates box math to `taffy` (Flexbox) + explicit canvas anchors. The renderer knows exact bounding boxes for every node.
 4. **Stateless fast loop**: Sub-100 ms full re-render beats stateful session/transaction machinery. Edit DSL → `render` → read diagnostics → fix.

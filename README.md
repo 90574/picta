@@ -15,9 +15,13 @@ Image generators excel at lighting and texture, but break Chinese/Latin typograp
 | **ImageMagick CLI** | ~100 MB+ external delegates | Manual pixel math & fragile `-gravity` stack | Silent visual failures |
 | **Headless Chromium** | ~300 MB+ browser runtime | Full CSS (heavy cold start) | Requires vision-model screenshots |
 | **Raw SVG** | Lightweight | No auto-wrap / no Flexbox (blind `x,y` guessing) | Clipping & overlap unseen |
-| **Picta** | **~3.0 MiB single binary** | **`taffy` Flexbox + print & kinetic typography (`serif`, `vertical`, `pangu`, `skew`, `color=grad(...)`, `outline`) + 3-layer cutout compositing (`chroma_key`, `mask_img`, `rim_light`, `radial`, `glow`) + `qr` / `seal`** | **Deterministic pixel, WCAG & aesthetic JSON oracle + `--autofix`** |
+| **Picta** | **~3.3 MiB single binary** | **`taffy` Flexbox + mixed CJK/Latin & Mojikumi typography (`serif`, `vertical`, `pangu`, `balance`, `color=grad(...)`, O(W·H) `outline`) + Oklab darkroom & 1:1 `fill_img(..., canvas)` clipping + pure-Rust `picta animate` motion engine** | **14-rule deterministic pixel, WCAG & aesthetic JSON oracle + `--autofix`** |
 
 ![Picta F1 Night Race Champion Poster](examples/v05_f1_champion.jpg)
+
+![Picta Darkroom Chromatic Aperture](examples/v06_clipping_darkroom.jpg)
+
+![Picta Pure-Rust Motion Storyboard](examples/v09_motion_storyboard.jpg)
 
 ---
 
@@ -39,12 +43,12 @@ picta --help
 git clone https://github.com/90574/picta.git
 cd picta
 cargo build --release
-# Binary: target/release/picta (~3.0 MiB with subsetted DejaVu Sans fallback)
+# Binary: target/release/picta (~3.3 MiB with subsetted DejaVu Sans fallback)
 
 # Optional: install into ~/.cargo/bin
 cargo install --path .
 
-# Optional bare build without embedded fallback font (~2.9 MiB):
+# Optional bare build without embedded fallback font (~3.2 MiB):
 cargo build --release --no-default-features
 ```
 
@@ -140,11 +144,21 @@ canvas poster #d8dce0
 - **10 Canvas Presets & Production Export**: `og`, `xhs`, `bili`, `square`, `story`, `poster`, `portrait`, `wechat`, `banner`, `a4` — plus one-command `--presets`, Retina `--scale 2`, JPEG `--quality`, PNG/JPG/WebP auto-encoding, multi-page `---` decks + `--contact-sheet`, `{{var}}` templates, `picta batch` (CSV/JSONL), and `--autofix` (auto-applies `clipping`, `text_contrast`, and `orphan_line` fixes)
 - **Smart Composition**: `taffy` Flexbox + 10 explicit anchors + 5 smart auto-avoidance anchors (`@auto`, `@auto-top/bottom/left/right`) + saliency-aware `img focus=auto` cover cropping
 - **Image-Harmonized Oklab Palette**: `palette(dominant|accent|dark|light[, alpha])` extracts cohesive tones in perceptual Oklab space directly from the photograph into any color slot
-- **Print, Kinetic & Display Typography**: mixed **CJK+Latin script pairing**, automatic **Pangu spacing** & **Mojikumi punctuation compression** (opt-out `raw`), optical size-aware default `line-height`, `vertical` right-to-left CJK columns with optical bbox centering, `serif`, multi-level `weight`, `tracking`, `balance`, Oklab gradient text `color=grad(...)`, photo-filled clipping mask `fill_img(...)`, sibling `clip-prev`, O(W·H) EDT `outline`/`stroke`, 11 blend modes, `rotate`, `skew`, `scale-x`, `decorative` depth layers, inline `**accent**` & `==highlight==`, `color=auto`, `fit`, and soft Gaussian-feathered `| scrim(auto)` *(for cross-OS pixel determinism or CJK on headless Linux without system CJK fonts, pass explicit `font="/path/to/font.ttf"`)*
+- **Print, Kinetic & Display Typography**: mixed **CJK+Latin script pairing**, automatic **Pangu spacing** & **Mojikumi punctuation compression** (opt-out `raw`), optical size-aware default `line-height`, `vertical` right-to-left CJK columns with optical bbox centering, `serif`, multi-level `weight`, `tracking`, `balance`, Oklab gradient text `color=grad(...)`, photo-filled & 1:1 canvas-aligned clipping mask `fill_img("photo.jpg"[, cover|contain|fill|canvas[, focus]])`, sibling `clip-prev`, O(W·H) EDT `outline`/`stroke`, 11 blend modes, `rotate`, `skew`, `scale-x`, `decorative` depth layers, inline `**accent**` & `==highlight==`, `color=auto`, `fit`, and soft Gaussian-feathered `| scrim(auto)` *(for cross-OS pixel determinism or CJK on headless Linux without system CJK fonts, pass explicit `font="/path/to/font.ttf"`)*
 - **Oklab Compositor & Darkroom Pipeline**: modular `src/render/` engine with Oklab perceptual gradients + IGN 1-LSB dithering, LUT-fused darkroom grading (`exposure` with filmic highlight rolloff, `levels`, filmic `contrast`, `saturate`, `warmth`, `vibrance`, `duotone`, `gradient_map`), luminance-weighted photographic `grain`, physical 2-layer `shadow`, vibrant specular `glass`, pixel-snapped 1px hairlines, alpha-safe `sharpen`/`chromatic`, O(W·H) `rim_light`, bilinear linear-light `motion_blur`, `chroma_key`, `mask`/`mask_img`, `glow`, `frame`, `vignette`, `halftone`
-- **Lean Pure-Rust Motion Engine (`picta animate`)**: multi-scene `timeline` / `scene` DSL with layout-once per scene fast path, analytical damped `spring(k,c[,m])` & `cubic-bezier(...)` easing, `stagger`, Ken Burns camera, centered-shutter linear-light motion blur, `--at` / `--storyboard N` Oracle QA, and parallel `ffmpeg` stdin piping (`.mp4`/`.webm`/`.gif`)
+- **Lean Pure-Rust Motion Engine (`picta animate`)**: multi-scene `timeline` / `scene` DSL with layout-once per scene fast path, analytical damped `spring(k,c[,m])` & `cubic-bezier(...)` easing, `stagger`, Ken Burns camera, centered-shutter linear-light motion blur, scene-aware `--storyboard N` & `--at` Oracle QA, and parallel `ffmpeg` stdin piping (`.mp4`/`.webm`/`.gif`)
 - **Reference Scaffold (`probe --scaffold`)**: deterministically infers palette, quiet zones, and editable Picta DSL skeletons (`auto`, `vertical`, `cinema`) with 0 vision tokens
 - **Performance & Footprint**: compact stripped single binary (~3.3 MiB, 6 direct Rust crates, zero external runtime apps, `panic=abort`, subsetted fallback font, linear-light reusable-buffer Gaussian blur, cached decoded/fitted/filtered/probe/energy layers, parallel `--jobs` batch & motion rendering, automatic `Rgb8` opaque PNGs)
+
+### Measured Release Performance (Apple Silicon)
+
+| Workload | Throughput / Latency | Notes |
+| :--- | :--- | :--- |
+| Cold single-frame CLI (`demo` / `v06` / `v05`) | **35 – 95 ms** | Includes startup, font init, layout, render & Oracle |
+| `stroke=8` / `exposure` / `rim_light` / 8-op darkroom | **2.6× – 8.7× faster** | O(W·H) 2-pass EDT + LUT-fused single-pass color pipe |
+| `picta batch` 30× 1280×720 PNG (`palette` + `@auto` + `balance`) | **287 ms (104.5 fps)** | Cached probes/energy maps + `--jobs auto` parallel workers |
+| `picta animate` 1280×720 MP4 (multi-scene + Ken Burns + spring) | **34 – 55 fps (1.1–1.8× real-time)** | Layout-once per scene + parallel `ffmpeg` stdin pipe |
+| `picta animate --shutter 0.5 --samples 4` (150f = 600 sub-frames) | **6.94 s (21.6 fps)** | Linear-light centered-shutter temporal motion blur |
 
 ---
 
