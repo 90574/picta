@@ -40,8 +40,6 @@ pub struct Report {
     pub nodes: Option<Vec<NodeBox>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub autofixes: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub studio_url: Option<String>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -55,11 +53,13 @@ pub fn inspect(
     debug: Option<String>,
     include_nodes: bool,
     strict: bool,
+    export_scale: f32,
 ) -> Report {
     let cw = pixmap.width() as f32;
     let ch = pixmap.height() as f32;
     let canvas_rect = RectF { x: 0.0, y: 0.0, w: cw, h: ch };
     let aesthetic_sev = if strict { "warning" } else { "hint" };
+    let inv_export_scale = 1.0 / export_scale.max(0.25);
     let mut flat = Vec::new();
     flatten_nodes(nodes, &mut flat);
 
@@ -81,11 +81,13 @@ pub fn inspect(
             });
         }
 
-        // Aesthetic: upscale_blur (check both background and foreground images).
+        // Aesthetic: upscale_blur normalized by export `--scale` so Retina 2x exports don't false-warn.
         if let (NodeKind::Img { fit, .. }, Some((nw, nh))) = (&n.node.kind, n.natural_img_size) {
             if nw > 0 && nh > 0 {
-                let sx = n.rect.w / nw as f32;
-                let sy = n.rect.h / nh as f32;
+                let logical_w = n.rect.w * inv_export_scale;
+                let logical_h = n.rect.h * inv_export_scale;
+                let sx = logical_w / nw as f32;
+                let sy = logical_h / nh as f32;
                 let scale = match fit {
                     Fit::Cover | Fit::Fill => sx.max(sy),
                     Fit::Contain => sx.min(sy),
@@ -97,14 +99,14 @@ pub fn inspect(
                         severity: aesthetic_sev,
                         detail: format!(
                             "Upscaled {:.2}x ({}x{} -> {:.0}x{:.0})",
-                            scale, nw, nh, n.rect.w, n.rect.h
+                            scale, nw, nh, logical_w, logical_h
                         ),
                         fix: format!(
                             "Limit display size to <={:.0}x{:.0} or supply a >={:.0}x{:.0} source image.",
                             nw as f32 * 1.5,
                             nh as f32 * 1.5,
-                            n.rect.w.ceil(),
-                            n.rect.h.ceil()
+                            logical_w.ceil(),
+                            logical_h.ceil()
                         ),
                     });
                 }
@@ -295,20 +297,27 @@ pub fn inspect(
         }
     }
 
-    // 3. WCAG 2.1 text contrast against sampled rendered backdrop
+    // 3. WCAG 2.1 text contrast measured on final composited pixels (glyph strokes vs local backdrop)
     for ts in text_samples {
-        let fg_lum = relative_luminance(ts.color.r, ts.color.g, ts.color.b);
-        let bg_lum = ts.backdrop_luminance;
-        let ratio = contrast_ratio(fg_lum, bg_lum);
-        let is_large = ts.size >= 24.0 || (ts.bold && ts.size >= 18.67);
+        let logical_size = ts.size * inv_export_scale;
+        let is_large = logical_size >= 24.0 || (ts.bold && logical_size >= 18.67);
         let min_ratio = if is_large { 3.0 } else { 4.5 };
-        if ratio < min_ratio {
-            let fix = suggest_contrast_fix(fg_lum, bg_lum, min_ratio);
+        if ts.worst_ratio < min_ratio {
+            let mut fix = suggest_contrast_fix(ts.worst_fg_lum, ts.worst_bg_lum, min_ratio);
+            let detail = if ts.effective_alpha < 0.98 {
+                fix = format!("Raise text opacity/alpha (currently {:.2}) or {}", ts.effective_alpha, fix);
+                format!(
+                    "Contrast {:.2}:1 < {:.1}:1 (effective alpha {:.2})",
+                    ts.worst_ratio, min_ratio, ts.effective_alpha
+                )
+            } else {
+                format!("Contrast {:.2}:1 < {:.1}:1", ts.worst_ratio, min_ratio)
+            };
             diags.push(Diagnostic {
                 node: ts.node_id.clone(),
                 rule: "text_contrast",
                 severity: "warning",
-                detail: format!("Contrast {:.2}:1 < {:.1}:1", ratio, min_ratio),
+                detail,
                 fix,
             });
         }
@@ -350,7 +359,6 @@ pub fn inspect(
         debug,
         nodes: node_boxes,
         autofixes: None,
-        studio_url: None,
         diagnostics: diags,
     }
 }
@@ -520,7 +528,6 @@ fn check_anti_slop(
                     n.node.kind,
                     NodeKind::Text { .. }
                         | NodeKind::Img { .. }
-                        | NodeKind::Video { .. }
                         | NodeKind::Icon { .. }
                         | NodeKind::Sparkline { .. }
                         | NodeKind::Bar { .. }

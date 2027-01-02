@@ -1,7 +1,7 @@
 # Picta v0.8 Design — Animation Engine, Video Clips, Multi-Track Audio & Studio Timeline
 
 **Date:** 2027-01-01  
-**Status:** Draft (pending review & approval)  
+**Status:** Superseded (archived — timeline/video/ffmpeg removed to preserve Picta's pure-Rust static 2D core; belongs in a separate project)  
 **Scope Size:** Project (multi-module feature addition, zero new Rust dependencies)
 
 ---

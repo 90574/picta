@@ -1,4 +1,3 @@
-mod darkroom;
 mod dsl;
 mod font;
 mod icon;
@@ -8,8 +7,6 @@ mod oracle;
 mod probe;
 mod qr;
 mod render;
-mod studio;
-mod timeline;
 mod workflow;
 
 use std::collections::HashMap;
@@ -31,7 +28,6 @@ pub struct RunOptions<'a> {
     pub scale: f32,
     pub quality: u8,
     pub autofix: bool,
-    pub strip_darkroom: bool,
     pub vars: Option<&'a HashMap<String, String>>,
 }
 
@@ -46,7 +42,6 @@ impl Default for RunOptions<'_> {
             scale: 1.0,
             quality: 90,
             autofix: false,
-            strip_darkroom: false,
             vars: None,
         }
     }
@@ -88,9 +83,6 @@ pub fn execute_single_page_pixmap(
     }
     let scale = opts.scale.clamp(0.25, 4.0);
     doc.scale_by(scale);
-    if opts.strip_darkroom {
-        strip_darkroom_nodes(&mut doc.children);
-    }
 
     let mut all_fixes: Vec<String> = Vec::new();
     let max_passes = if opts.autofix { 3 } else { 1 };
@@ -110,6 +102,7 @@ pub fn execute_single_page_pixmap(
             opts.debug.map(|p| p.display().to_string()),
             opts.include_nodes,
             opts.strict,
+            scale,
         );
         out_pm = Some(out.pixmap);
         if opts.autofix && pass + 1 < max_passes && !rep.diagnostics.is_empty() {
@@ -130,7 +123,7 @@ pub fn execute_single_page_pixmap(
     }
 
     if let Some(p) = opts.output {
-        render::save_pixmap_with_meta(&pixmap, p, opts.quality, Some(page_src))?;
+        render::save_pixmap_with_quality(&pixmap, p, opts.quality)?;
     }
     if let Some(dp) = opts.debug {
         let dbg_pm = render::render_debug_overlay(&pixmap, &resolved, &report.diagnostics, font_ctx);
@@ -138,18 +131,6 @@ pub fn execute_single_page_pixmap(
     }
 
     Ok((report, pixmap))
-}
-
-fn strip_darkroom_nodes(nodes: &mut Vec<dsl::Node>) {
-    nodes.retain(|n| !matches!(n.kind, dsl::NodeKind::Adjust));
-    for n in nodes.iter_mut() {
-        if matches!(n.kind, dsl::NodeKind::Img { .. } | dsl::NodeKind::Video { .. }) {
-            n.common
-                .filters
-                .retain(|f| !darkroom::is_studio_compare_strip_filter(f));
-        }
-        strip_darkroom_nodes(&mut n.children);
-    }
 }
 
 fn read_input(path: &str) -> Result<(String, PathBuf), String> {
@@ -175,16 +156,13 @@ fn read_input(path: &str) -> Result<(String, PathBuf), String> {
 
 fn print_help() {
     eprintln!(
-        "picta {} — zero-dependency 2D typography & composition engine for AI agents\n\n\
+        "picta {} — pure-Rust single-binary 2D typography & composition engine for AI agents\n\n\
          USAGE:\n  \
            picta render <spec.picta|-> -o <out.png|.jpg|.webp> [--presets og,xhs] [--var k=v] [--scale 2] [--quality 85] [--autofix] [--contact-sheet <sheet.png>] [--debug <dbg.png>] [--strict]\n  \
            picta inspect <spec.picta|-> [--preset og] [--var k=v] [--scale 2] [--autofix] [--strict]\n  \
            picta probe <image> [--scaffold[=auto|vertical|cinema]]\n  \
-           picta tweak <spec.picta|-> [--set node.prop=val ...] [--nudge node=dx,dy ...] [-i|--in-place] [-o <out>] [--strict]\n  \
-           picta watch <spec.picta> -o <out.png|.jpg|.webp> [--preset og] [--scale 1] [--quality 90] [--autofix] [--strict]\n  \
-           picta studio <spec.picta> [--port 0] [--no-open]\n  \
+           picta tweak <spec.picta|-> [--set node.prop=val ...] [--nudge node=dx,dy ...] [-i|--in-place] [-o <out>] [--preset og] [--scale 1] [--quality 90] [--strict]\n  \
            picta batch <template.picta> --data <rows.jsonl|csv> --out-dir <dir> [--pattern \"{{_index}}.png\"] [--preset og] [--scale 1] [--quality 90] [--autofix] [--contact-sheet <sheet.png>] [--strict]\n  \
-           picta explore <image> --title \"...\" [--subtitle \"...\"] -o <sheet.png> [--preset poster] [--quality 90]\n  \
            picta mcp [--root <dir>]\n",
         env!("CARGO_PKG_VERSION")
     );
@@ -192,103 +170,159 @@ fn print_help() {
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args.iter().skip(1).any(|a| a == "-h" || a == "--help") {
         print_help();
         return;
     }
 
     let mut font_ctx = FontCtx::new();
-    let res = match args[0].as_str() {
+    let res: Result<bool, String> = match args[0].as_str() {
         "render" => run_render(&args[1..], &mut font_ctx),
         "inspect" => run_inspect(&args[1..], &mut font_ctx),
-        "probe" => run_probe(&args[1..]),
+        "probe" => run_probe(&args[1..]).map(|_| true),
         "tweak" => run_tweak(&args[1..], &mut font_ctx),
-        "watch" => run_watch(&args[1..], &mut font_ctx),
-        "studio" => run_studio(&args[1..], &mut font_ctx),
         "batch" => run_batch(&args[1..], &mut font_ctx),
-        "explore" => run_explore(&args[1..], &mut font_ctx),
-        "mcp" => run_mcp(&args[1..], &mut font_ctx),
+        "mcp" => run_mcp(&args[1..], &mut font_ctx).map(|_| true),
         other => Err(format!(
-            "unknown subcommand '{other}' (expected: render, inspect, probe, tweak, watch, studio, batch, explore, mcp)"
+            "unknown subcommand '{other}' (expected: render, inspect, probe, tweak, batch, mcp)"
         )),
     };
 
-    if let Err(e) = res {
-        eprintln!("error: {e}");
-        process::exit(1);
+    match res {
+        Ok(true) => {}
+        Ok(false) => process::exit(1),
+        Err(e) => {
+            eprintln!("error: {e}");
+            process::exit(1);
+        }
+    }
+}
+
+struct CommonCli<'a> {
+    input: Option<&'a str>,
+    output: Option<PathBuf>,
+    contact_sheet: Option<PathBuf>,
+    presets: Vec<String>,
+    vars: HashMap<String, String>,
+    scale: f32,
+    quality: u8,
+    autofix: bool,
+    strict: bool,
+}
+
+impl Default for CommonCli<'_> {
+    fn default() -> Self {
+        Self {
+            input: None,
+            output: None,
+            contact_sheet: None,
+            presets: Vec::new(),
+            vars: HashMap::new(),
+            scale: 1.0,
+            quality: 90,
+            autofix: false,
+            strict: false,
+        }
+    }
+}
+
+impl CommonCli<'_> {
+    fn single_size_override(&self) -> Result<Option<(u32, u32)>, String> {
+        self.presets.first().map(|p| dsl::parse_size_or_preset(p)).transpose()
+    }
+}
+
+struct ArgCursor<'a> {
+    args: &'a [String],
+    i: usize,
+}
+
+#[derive(Clone, Copy)]
+struct CliCaps {
+    output: bool,
+    contact_sheet: bool,
+    presets_multi: bool,
+    vars: bool,
+    quality: bool,
+    autofix: bool,
+    stdin: bool,
+}
+
+impl<'a> ArgCursor<'a> {
+    fn new(args: &'a [String]) -> Self {
+        Self { args, i: 0 }
+    }
+
+    fn next(&mut self) -> Option<&'a str> {
+        let s = self.args.get(self.i)?.as_str();
+        self.i += 1;
+        Some(s)
+    }
+
+    fn take(&mut self, msg: &str) -> Result<&'a str, String> {
+        self.next().ok_or_else(|| msg.to_string())
+    }
+
+    fn take_parse<T: std::str::FromStr>(&mut self, flag: &str) -> Result<T, String> {
+        let v = self.take(&format!("missing value after {flag}"))?;
+        v.parse::<T>().map_err(|_| format!("invalid {flag} '{v}'"))
+    }
+
+    fn parse_common(&mut self, tok: &'a str, c: &mut CommonCli<'a>, caps: CliCaps) -> Result<bool, String> {
+        match tok {
+            "-o" | "--output" if caps.output => c.output = Some(PathBuf::from(self.take("missing path after -o")?)),
+            "--contact-sheet" if caps.contact_sheet => {
+                c.contact_sheet = Some(PathBuf::from(self.take("missing path after --contact-sheet")?));
+            }
+            "--preset" => c.presets.push(self.take("missing preset after --preset")?.to_string()),
+            "--presets" if caps.presets_multi => {
+                let raw = self.take("missing preset list after --presets")?;
+                for p in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    c.presets.push(p.to_string());
+                }
+            }
+            "--var" if caps.vars => {
+                let (k, v) = parse_var_kv(self.take("missing key=value after --var")?)?;
+                c.vars.insert(k, v);
+            }
+            "--scale" => c.scale = self.take_parse("--scale")?,
+            "--quality" if caps.quality => c.quality = self.take_parse("--quality")?,
+            "--autofix" if caps.autofix => c.autofix = true,
+            "--strict" => c.strict = true,
+            s if !s.starts_with('-') || (caps.stdin && s == "-") => {
+                if c.input.is_some() {
+                    return Err(format!("unexpected argument '{s}'"));
+                }
+                c.input = Some(s);
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 }
 
 fn run_mcp(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
+    let mut cur = ArgCursor::new(args);
     let mut root: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--root" => {
-                i += 1;
-                root = Some(PathBuf::from(args.get(i).ok_or("missing dir after --root")?));
-            }
+    while let Some(arg) = cur.next() {
+        match arg {
+            "--root" => root = Some(PathBuf::from(cur.take("missing dir after --root")?)),
             s => return Err(format!("unknown mcp flag '{s}'")),
         }
-        i += 1;
     }
     mcp::serve_stdio(font_ctx, root.as_deref())
 }
 
-fn run_studio(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
-    let mut file: Option<PathBuf> = None;
-    let mut output: Option<PathBuf> = None;
-    let mut port = 0u16;
-    let mut auto_open = true;
-    let mut idle_minutes: Option<u64> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--port" | "-p" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing port number after --port")?;
-                port = v.parse::<u16>().map_err(|_| format!("invalid --port '{v}'"))?;
-            }
-            "-o" | "--output" => {
-                i += 1;
-                output = Some(PathBuf::from(args.get(i).ok_or("missing path after --output")?));
-            }
-            "--idle-minutes" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing minutes after --idle-minutes")?;
-                idle_minutes = Some(v.parse::<u64>().map_err(|_| format!("invalid --idle-minutes '{v}'"))?);
-            }
-            "--no-open" => auto_open = false,
-            s if s.starts_with('-') => return Err(format!("unknown studio flag '{s}'")),
-            s => {
-                if file.is_some() {
-                    return Err(format!("unexpected argument '{s}'"));
-                }
-                file = Some(PathBuf::from(s));
-            }
-        }
-        i += 1;
-    }
-    let path = file.ok_or("missing .picta or .png file path for studio")?;
-    studio::serve_studio(&path, output.as_deref(), port, auto_open, idle_minutes, font_ctx)
-}
-
-fn run_tweak(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
-    let mut input: Option<&str> = None;
-    let mut output: Option<PathBuf> = None;
+fn run_tweak(args: &[String], font_ctx: &mut FontCtx) -> Result<bool, String> {
+    let mut cur = ArgCursor::new(args);
+    let mut c = CommonCli::default();
     let mut in_place = false;
-    let mut preset: Option<&str> = None;
-    let mut scale = 1.0f32;
-    let mut quality = 90u8;
-    let mut strict = false;
     let mut ops: Vec<workflow::TweakOp> = Vec::new();
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
+    while let Some(arg) = cur.next() {
+        match arg {
             "--set" | "-s" => {
-                i += 1;
-                let raw = args.get(i).ok_or("missing node.prop=value after --set")?;
+                let raw = cur.take("missing node.prop=value after --set")?;
                 let (lhs, val) = raw
                     .split_once('=')
                     .ok_or_else(|| format!("invalid --set '{raw}' (expected node.prop=value)"))?;
@@ -302,8 +336,7 @@ fn run_tweak(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
                 });
             }
             "--nudge" => {
-                i += 1;
-                let raw = args.get(i).ok_or("missing node=dx,dy after --nudge")?;
+                let raw = cur.take("missing node=dx,dy after --nudge")?;
                 let (node, coords) = raw
                     .split_once('=')
                     .ok_or_else(|| format!("invalid --nudge '{raw}' (expected node=dx,dy)"))?;
@@ -319,59 +352,39 @@ fn run_tweak(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
                 });
             }
             "-i" | "--in-place" => in_place = true,
-            "-o" | "--output" => {
-                i += 1;
-                output = Some(PathBuf::from(args.get(i).ok_or("missing path after -o")?));
-            }
-            "--preset" => {
-                i += 1;
-                preset = Some(args.get(i).map(String::as_str).ok_or("missing preset after --preset")?);
-            }
-            "--scale" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing number after --scale")?;
-                scale = v.parse::<f32>().map_err(|_| format!("invalid --scale '{v}'"))?;
-            }
-            "--quality" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing number after --quality")?;
-                quality = v.parse::<u8>().map_err(|_| format!("invalid --quality '{v}'"))?;
-            }
-            "--strict" => strict = true,
-            s if s.starts_with('-') && s != "-" => return Err(format!("unknown tweak flag '{s}'")),
-            s => {
-                if input.is_some() {
-                    return Err(format!("unexpected argument '{s}'"));
-                }
-                input = Some(s);
-            }
+            _ if cur.parse_common(
+                arg,
+                &mut c,
+                CliCaps { output: true, contact_sheet: false, presets_multi: false, vars: false, quality: true, autofix: false, stdin: true },
+            )? => {}
+            s => return Err(format!("unknown tweak flag '{s}'")),
         }
-        i += 1;
     }
 
-    let input_path = input.ok_or("missing input .picta file (or '-' for stdin)")?;
+    let input_path = c.input.ok_or("missing input .picta file (or '-' for stdin)")?;
     let (src, base_dir) = read_input(input_path)?;
     let (patched, changes) = workflow::apply_tweaks(&src, &ops)?;
     if in_place && input_path != "-" {
         std::fs::write(input_path, &patched)
             .map_err(|e| format!("failed writing '{input_path}': {e}"))?;
     }
-    let size_override = preset.map(dsl::parse_size_or_preset).transpose()?;
+    let size_override = c.single_size_override()?;
     let report = execute_dsl(
         &patched,
         &base_dir,
         font_ctx,
         RunOptions {
-            output: output.as_deref(),
-            include_nodes: output.is_none(),
-            strict,
+            output: c.output.as_deref(),
+            include_nodes: c.output.is_none(),
+            strict: c.strict,
             size_override,
-            scale,
-            quality,
+            scale: c.scale,
+            quality: c.quality,
             ..RunOptions::default()
         },
     )?;
 
+    let ok = report.status != "error";
     let mut resp = serde_json::json!({
         "changes": changes,
         "report": report,
@@ -380,101 +393,7 @@ fn run_tweak(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
         resp["dsl"] = serde_json::Value::String(patched);
     }
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
-    Ok(())
-}
-
-fn run_watch(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
-    let mut input: Option<PathBuf> = None;
-    let mut output: Option<PathBuf> = None;
-    let mut preset: Option<&str> = None;
-    let mut scale = 1.0f32;
-    let mut quality = 90u8;
-    let mut autofix = false;
-    let mut strict = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-o" | "--output" => {
-                i += 1;
-                output = Some(PathBuf::from(args.get(i).ok_or("missing path after -o")?));
-            }
-            "--preset" => {
-                i += 1;
-                preset = Some(args.get(i).map(String::as_str).ok_or("missing preset after --preset")?);
-            }
-            "--scale" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing number after --scale")?;
-                scale = v.parse::<f32>().map_err(|_| format!("invalid --scale '{v}'"))?;
-            }
-            "--quality" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing number after --quality")?;
-                quality = v.parse::<u8>().map_err(|_| format!("invalid --quality '{v}'"))?;
-            }
-            "--autofix" => autofix = true,
-            "--strict" => strict = true,
-            s if s.starts_with('-') => return Err(format!("unknown watch flag '{s}'")),
-            s => {
-                if input.is_some() {
-                    return Err(format!("unexpected argument '{s}'"));
-                }
-                input = Some(PathBuf::from(s));
-            }
-        }
-        i += 1;
-    }
-
-    let in_path = input.ok_or("missing .picta file path for watch")?;
-    let out_path = output.ok_or("missing -o <output> path for watch")?;
-    let size_override = preset.map(dsl::parse_size_or_preset).transpose()?;
-    let base_dir = in_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-
-    eprintln!("Watching {} -> {} (Ctrl+C to stop)", in_path.display(), out_path.display());
-    let mut last_mtime: Option<std::time::SystemTime> = None;
-
-    loop {
-        let cur_mtime = std::fs::metadata(&in_path).and_then(|m| m.modified()).ok();
-        if cur_mtime.is_some() && cur_mtime != last_mtime {
-            last_mtime = cur_mtime;
-            let start = std::time::Instant::now();
-            match std::fs::read_to_string(&in_path).and_then(|src| {
-                execute_dsl(
-                    &src,
-                    &base_dir,
-                    font_ctx,
-                    RunOptions {
-                        output: Some(&out_path),
-                        strict,
-                        size_override,
-                        scale,
-                        quality,
-                        autofix,
-                        ..RunOptions::default()
-                    },
-                )
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))
-            }) {
-                Ok(rep) => {
-                    eprintln!(
-                        "[{}ms] {} ({}x{}, {} diagnostics)",
-                        start.elapsed().as_millis(),
-                        rep.status.to_uppercase(),
-                        rep.size[0],
-                        rep.size[1],
-                        rep.diagnostics.len()
-                    );
-                }
-                Err(e) => eprintln!("[error] {e}"),
-            }
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
-    }
+    Ok(ok)
 }
 
 fn parse_var_kv(raw: &str) -> Result<(String, String), String> {
@@ -488,193 +407,32 @@ fn parse_var_kv(raw: &str) -> Result<(String, String), String> {
     Ok((key.to_string(), v.to_string()))
 }
 
-fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
-    let mut input: Option<&str> = None;
-    let mut output: Option<PathBuf> = None;
+fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<bool, String> {
+    let mut cur = ArgCursor::new(args);
+    let mut c = CommonCli::default();
     let mut debug: Option<PathBuf> = None;
-    let mut contact_sheet: Option<PathBuf> = None;
-    let mut presets: Vec<String> = Vec::new();
-    let mut vars: HashMap<String, String> = HashMap::new();
-    let mut scale = 1.0f32;
-    let mut quality = 90u8;
-    let mut autofix = false;
-    let mut strict = false;
-    let mut at_time: Option<f32> = None;
-    let mut storyboard: Option<usize> = None;
-    let mut fps_override: Option<u32> = None;
-    let mut motion_blur = 1u32;
-    let mut range: Option<(f32, f32)> = None;
-    let mut draft = false;
-    let mut open_studio = env::var("PICTA_OPEN")
-        .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false);
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-o" | "--output" => {
-                i += 1;
-                output = Some(PathBuf::from(args.get(i).ok_or("missing path after -o")?));
-            }
-            "--debug" => {
-                i += 1;
-                debug = Some(PathBuf::from(args.get(i).ok_or("missing path after --debug")?));
-            }
-            "--contact-sheet" => {
-                i += 1;
-                contact_sheet = Some(PathBuf::from(
-                    args.get(i).ok_or("missing path after --contact-sheet")?,
-                ));
-            }
-            "--preset" | "--presets" => {
-                i += 1;
-                let raw = args.get(i).ok_or("missing preset list after --presets")?;
-                for p in raw.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
-                    presets.push(p.to_string());
-                }
-            }
-            "--var" => {
-                i += 1;
-                let (k, v) = parse_var_kv(args.get(i).ok_or("missing key=value after --var")?)?;
-                vars.insert(k, v);
-            }
-            "--scale" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing number after --scale")?;
-                scale = v.parse::<f32>().map_err(|_| format!("invalid --scale '{v}'"))?;
-            }
-            "--quality" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing number after --quality")?;
-                quality = v.parse::<u8>().map_err(|_| format!("invalid --quality '{v}'"))?;
-            }
-            "--autofix" => autofix = true,
-            "--strict" => strict = true,
-            "--draft" => draft = true,
-            "--at" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing time after --at")?;
-                at_time = Some(dsl::parse_time_sec(v, 1)?);
-            }
-            "--storyboard" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing frame count after --storyboard")?;
-                storyboard = Some(v.parse::<usize>().map_err(|_| format!("invalid --storyboard '{v}'"))?);
-            }
-            "--fps" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing number after --fps")?;
-                fps_override = Some(v.parse::<u32>().map_err(|_| format!("invalid --fps '{v}'"))?);
-            }
-            "--motion-blur" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing sample count after --motion-blur")?;
-                motion_blur = v.parse::<u32>().map_err(|_| format!("invalid --motion-blur '{v}'"))?;
-            }
-            "--range" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing t0..t1 after --range")?;
-                let (a, b) = v.split_once("..").ok_or("invalid --range (expected t0..t1)")?;
-                range = Some((dsl::parse_time_sec(a, 1)?, dsl::parse_time_sec(b, 1)?));
-            }
-            "--open" => open_studio = true,
-            "--no-open" => open_studio = false,
-            s if s.starts_with('-') && s != "-" => return Err(format!("unknown flag '{s}'")),
-            s => {
-                if input.is_some() {
-                    return Err(format!("unexpected argument '{s}'"));
-                }
-                input = Some(s);
-            }
+    while let Some(arg) = cur.next() {
+        match arg {
+            "--debug" => debug = Some(PathBuf::from(cur.take("missing path after --debug")?)),
+            _ if cur.parse_common(
+                arg,
+                &mut c,
+                CliCaps { output: true, contact_sheet: true, presets_multi: true, vars: true, quality: true, autofix: true, stdin: true },
+            )? => {}
+            s => return Err(format!("unknown flag '{s}'")),
         }
-        i += 1;
     }
 
-    let input_path = input.ok_or("missing input DSL file (or '-' for stdin)")?;
-    let out_path = output.ok_or("missing required -o <output> path")?;
+    let input_path = c.input.ok_or("missing input DSL file (or '-' for stdin)")?;
+    let out_path = c.output.take().ok_or("missing required -o <output> path")?;
     let (src, base_dir) = read_input(input_path)?;
 
-    // Animation / multi-scene timeline document
-    if timeline::is_timeline_dsl(&src) {
-        let size_override = presets.first().map(|p| dsl::parse_size_or_preset(p)).transpose()?;
-        if let Some(n) = storyboard {
-            let (mut rep, sheet) = timeline::render_timeline_storyboard(
-                &src,
-                &base_dir,
-                n,
-                size_override,
-                strict,
-                Some(&vars),
-                font_ctx,
-            )?;
-            render::save_pixmap_with_quality(&sheet, &out_path, quality)?;
-            rep["output"] = serde_json::Value::String(out_path.display().to_string());
-            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
-            return Ok(());
-        }
-        let ext = out_path.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-        let is_still_ext = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp")
-            && !out_path.to_string_lossy().contains("%04d")
-            && !out_path.to_string_lossy().contains("{frame}");
-        if at_time.is_some() || is_still_ext {
-            let t = at_time.unwrap_or(0.0);
-            let (mut rep, pm, summary) = timeline::render_timeline_frame_at(
-                &src,
-                &base_dir,
-                t,
-                size_override,
-                scale,
-                false,
-                strict,
-                false,
-                Some(&vars),
-                font_ctx,
-            )?;
-            render::save_pixmap_with_meta(&pm, &out_path, quality, Some(&src))?;
-            rep.output = Some(out_path.display().to_string());
-            if open_studio && rep.status != "error" {
-                let spec_ref = PathBuf::from(input_path);
-                if let Ok(url) = studio::open_or_notify_studio(&spec_ref, Some(&out_path), Some(&src)) {
-                    rep.studio_url = Some(url);
-                }
-            }
-            let out_json = serde_json::json!({
-                "report": rep,
-                "timeline": summary,
-            });
-            println!("{}", serde_json::to_string_pretty(&out_json).unwrap());
-            return Ok(());
-        }
-        let mut res = timeline::render_timeline_to_file(
-            &src,
-            &base_dir,
-            &out_path,
-            &timeline::ExportOptions {
-                fps_override,
-                size_override,
-                scale,
-                motion_blur,
-                range,
-                draft,
-                quality,
-            },
-            Some(&vars),
-        )?;
-        if open_studio {
-            let spec_ref = PathBuf::from(input_path);
-            if let Ok(url) = studio::open_or_notify_studio(&spec_ref, Some(&out_path), Some(&src)) {
-                res["studio_url"] = serde_json::Value::String(url);
-            }
-        }
-        println!("{}", serde_json::to_string_pretty(&res).unwrap());
-        return Ok(());
-    }
-
-    let pages = workflow::preprocess_pages(&src, &vars)?;
+    let pages = workflow::preprocess_pages(&src, &c.vars)?;
 
     // Multi-page carousel / deck document
     if pages.len() > 1 {
-        let size_override = presets.first().map(|p| dsl::parse_size_or_preset(p)).transpose()?;
+        let size_override = c.single_size_override()?;
         let mut page_reports = Vec::with_capacity(pages.len());
         let mut tiles: Vec<(String, Pixmap)> = Vec::with_capacity(pages.len());
         let mut overall = "ok";
@@ -686,13 +444,12 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
                 output: Some(&p_out),
                 debug: p_dbg.as_deref(),
                 include_nodes: false,
-                strict,
+                strict: c.strict,
                 size_override,
-                scale,
-                quality,
-                autofix,
-                strip_darkroom: false,
-                vars: Some(&vars),
+                scale: c.scale,
+                quality: c.quality,
+                autofix: c.autofix,
+                vars: Some(&c.vars),
             };
             let (rep, pm) = execute_single_page_pixmap(page_src, &base_dir, font_ctx, &opts)?;
             if rep.status == "error" {
@@ -703,9 +460,9 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
             tiles.push((format!("Page {tag}"), pm));
             page_reports.push(serde_json::json!({ "page": idx + 1, "report": rep }));
         }
-        let sheet_str = if let Some(sp) = &contact_sheet {
+        let sheet_str = if let Some(sp) = &c.contact_sheet {
             let sheet = workflow::compose_contact_sheet(&tiles, "Contact Sheet", font_ctx)?;
-            render::save_pixmap_with_quality(&sheet, sp, quality)?;
+            render::save_pixmap_with_quality(&sheet, sp, c.quality)?;
             Some(sp.display().to_string())
         } else {
             None
@@ -718,15 +475,12 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
             resp["contact_sheet"] = serde_json::Value::String(s);
         }
         println!("{}", serde_json::to_string_pretty(&resp).unwrap());
-        return Ok(());
+        return Ok(overall != "error");
     }
 
-    if presets.len() <= 1 {
-        let size_override = match presets.first() {
-            Some(p) => Some(dsl::parse_size_or_preset(p)?),
-            None => None,
-        };
-        let (mut report, _) = execute_single_page_pixmap(
+    if c.presets.len() <= 1 {
+        let size_override = c.single_size_override()?;
+        let (report, pm) = execute_single_page_pixmap(
             &pages[0],
             &base_dir,
             font_ctx,
@@ -734,35 +488,36 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
                 output: Some(&out_path),
                 debug: debug.as_deref(),
                 include_nodes: false,
-                strict,
+                strict: c.strict,
                 size_override,
-                scale,
-                quality,
-                autofix,
-                strip_darkroom: false,
-                vars: Some(&vars),
+                scale: c.scale,
+                quality: c.quality,
+                autofix: c.autofix,
+                vars: Some(&c.vars),
             },
         )?;
-        if open_studio && report.status != "error" {
-            let spec_ref = if input_path != "-" {
-                PathBuf::from(input_path)
-            } else {
-                let sib = out_path.with_extension("picta");
-                let _ = std::fs::write(&sib, &pages[0]);
-                sib
-            };
-            if let Ok(url) = studio::open_or_notify_studio(&spec_ref, Some(&out_path), Some(&pages[0])) {
-                report.studio_url = Some(url);
-            }
+        let ok = report.status != "error";
+        if let Some(sp) = &c.contact_sheet {
+            let label = c
+                .presets
+                .first()
+                .map(|p| format!("{p} ({}x{})", report.size[0], report.size[1]))
+                .unwrap_or_else(|| format!("Page 1 ({}x{})", report.size[0], report.size[1]));
+            let sheet = workflow::compose_contact_sheet(&[(label, pm)], "Contact Sheet", font_ctx)?;
+            render::save_pixmap_with_quality(&sheet, sp, c.quality)?;
+            let mut val = serde_json::to_value(&report).unwrap();
+            val["contact_sheet"] = serde_json::Value::String(sp.display().to_string());
+            println!("{}", serde_json::to_string_pretty(&val).unwrap());
+        } else {
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
         }
-        println!("{}", serde_json::to_string_pretty(&report).unwrap());
-        return Ok(());
+        return Ok(ok);
     }
 
-    let mut exports = Vec::with_capacity(presets.len());
-    let mut tiles: Vec<(String, Pixmap)> = Vec::with_capacity(presets.len());
+    let mut exports = Vec::with_capacity(c.presets.len());
+    let mut tiles: Vec<(String, Pixmap)> = Vec::with_capacity(c.presets.len());
     let mut overall = "ok";
-    for preset in &presets {
+    for preset in &c.presets {
         let dims = dsl::parse_size_or_preset(preset)?;
         let p_out = expand_preset_path(&out_path, preset);
         let p_dbg = debug.as_ref().map(|d| expand_preset_path(d, preset));
@@ -774,13 +529,12 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
                 output: Some(&p_out),
                 debug: p_dbg.as_deref(),
                 include_nodes: false,
-                strict,
+                strict: c.strict,
                 size_override: Some(dims),
-                scale,
-                quality,
-                autofix,
-                strip_darkroom: false,
-                vars: Some(&vars),
+                scale: c.scale,
+                quality: c.quality,
+                autofix: c.autofix,
+                vars: Some(&c.vars),
             },
         )?;
         if report.status == "error" {
@@ -794,9 +548,9 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
             "report": report,
         }));
     }
-    let sheet_str = if let Some(sp) = &contact_sheet {
+    let sheet_str = if let Some(sp) = &c.contact_sheet {
         let sheet = workflow::compose_contact_sheet(&tiles, "Multi-Preset Contact Sheet", font_ctx)?;
-        render::save_pixmap_with_quality(&sheet, sp, quality)?;
+        render::save_pixmap_with_quality(&sheet, sp, c.quality)?;
         Some(sp.display().to_string())
     } else {
         None
@@ -809,7 +563,7 @@ fn run_render(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
         resp["contact_sheet"] = serde_json::Value::String(s);
     }
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
-    Ok(())
+    Ok(overall != "error")
 }
 
 fn expand_indexed_path(base: &Path, token: &str, value: &str) -> PathBuf {
@@ -831,71 +585,21 @@ fn expand_preset_path(base: &Path, preset: &str) -> PathBuf {
     expand_indexed_path(base, "{preset}", &safe)
 }
 
-fn run_inspect(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
-    let mut input: Option<&str> = None;
-    let mut preset: Option<&str> = None;
-    let mut vars: HashMap<String, String> = HashMap::new();
-    let mut scale = 1.0f32;
-    let mut autofix = false;
-    let mut strict = false;
-    let mut at_time = 0.0f32;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--strict" => strict = true,
-            "--autofix" => autofix = true,
-            "--at" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing time after --at")?;
-                at_time = dsl::parse_time_sec(v, 1)?;
-            }
-            "--preset" => {
-                i += 1;
-                preset = Some(args.get(i).map(String::as_str).ok_or("missing preset after --preset")?);
-            }
-            "--var" => {
-                i += 1;
-                let (k, v) = parse_var_kv(args.get(i).ok_or("missing key=value after --var")?)?;
-                vars.insert(k, v);
-            }
-            "--scale" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing number after --scale")?;
-                scale = v.parse::<f32>().map_err(|_| format!("invalid --scale '{v}'"))?;
-            }
-            s if s.starts_with('-') && s != "-" => return Err(format!("unknown flag '{s}'")),
-            s => {
-                if input.is_some() {
-                    return Err(format!("unexpected argument '{s}'"));
-                }
-                input = Some(s);
-            }
+fn run_inspect(args: &[String], font_ctx: &mut FontCtx) -> Result<bool, String> {
+    let mut cur = ArgCursor::new(args);
+    let mut c = CommonCli::default();
+    while let Some(arg) = cur.next() {
+        if !cur.parse_common(
+            arg,
+            &mut c,
+            CliCaps { output: false, contact_sheet: false, presets_multi: false, vars: true, quality: false, autofix: true, stdin: true },
+        )? {
+            return Err(format!("unknown flag '{arg}'"));
         }
-        i += 1;
     }
-    let input_path = input.ok_or("missing input DSL file (or '-' for stdin)")?;
+    let input_path = c.input.ok_or("missing input DSL file (or '-' for stdin)")?;
     let (src, base_dir) = read_input(input_path)?;
-    let size_override = preset.map(dsl::parse_size_or_preset).transpose()?;
-
-    if timeline::is_timeline_dsl(&src) {
-        let (report, _, summary) = timeline::render_timeline_frame_at(
-            &src,
-            &base_dir,
-            at_time,
-            size_override,
-            scale,
-            true,
-            strict,
-            false,
-            Some(&vars),
-            font_ctx,
-        )?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({ "report": report, "timeline": summary })).unwrap()
-        );
-        return Ok(());
-    }
+    let size_override = c.single_size_override()?;
 
     let report = execute_dsl(
         &src,
@@ -905,89 +609,49 @@ fn run_inspect(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
             output: None,
             debug: None,
             include_nodes: true,
-            strict,
+            strict: c.strict,
             size_override,
-            scale,
+            scale: c.scale,
             quality: 90,
-            autofix,
-            strip_darkroom: false,
-            vars: Some(&vars),
+            autofix: c.autofix,
+            vars: Some(&c.vars),
         },
     )?;
 
+    let ok = report.status != "error";
     println!("{}", serde_json::to_string_pretty(&report).unwrap());
-    Ok(())
+    Ok(ok)
 }
 
-fn run_batch(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
-    let mut template_path: Option<&str> = None;
+fn run_batch(args: &[String], font_ctx: &mut FontCtx) -> Result<bool, String> {
+    let mut cur = ArgCursor::new(args);
+    let mut c = CommonCli::default();
     let mut data_path: Option<PathBuf> = None;
-    let mut out_dir: Option<PathBuf> = None;
     let mut pattern = "{_index}.png".to_string();
-    let mut contact_sheet: Option<PathBuf> = None;
-    let mut preset: Option<&str> = None;
-    let mut scale = 1.0f32;
-    let mut quality = 90u8;
-    let mut autofix = false;
-    let mut strict = false;
 
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--data" => {
-                i += 1;
-                data_path = Some(PathBuf::from(args.get(i).ok_or("missing path after --data")?));
-            }
-            "--out-dir" | "-o" => {
-                i += 1;
-                out_dir = Some(PathBuf::from(args.get(i).ok_or("missing dir after --out-dir")?));
-            }
-            "--pattern" => {
-                i += 1;
-                pattern = args.get(i).ok_or("missing pattern after --pattern")?.clone();
-            }
-            "--contact-sheet" => {
-                i += 1;
-                contact_sheet = Some(PathBuf::from(
-                    args.get(i).ok_or("missing path after --contact-sheet")?,
-                ));
-            }
-            "--preset" => {
-                i += 1;
-                preset = Some(args.get(i).map(String::as_str).ok_or("missing preset after --preset")?);
-            }
-            "--scale" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing number after --scale")?;
-                scale = v.parse::<f32>().map_err(|_| format!("invalid --scale '{v}'"))?;
-            }
-            "--quality" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing number after --quality")?;
-                quality = v.parse::<u8>().map_err(|_| format!("invalid --quality '{v}'"))?;
-            }
-            "--autofix" => autofix = true,
-            "--strict" => strict = true,
-            s if s.starts_with('-') => return Err(format!("unknown flag '{s}'")),
-            s => {
-                if template_path.is_some() {
-                    return Err(format!("unexpected argument '{s}'"));
-                }
-                template_path = Some(s);
-            }
+    while let Some(arg) = cur.next() {
+        match arg {
+            "--data" => data_path = Some(PathBuf::from(cur.take("missing path after --data")?)),
+            "--out-dir" => c.output = Some(PathBuf::from(cur.take("missing dir after --out-dir")?)),
+            "--pattern" => pattern = cur.take("missing pattern after --pattern")?.to_string(),
+            _ if cur.parse_common(
+                arg,
+                &mut c,
+                CliCaps { output: false, contact_sheet: true, presets_multi: false, vars: false, quality: true, autofix: true, stdin: false },
+            )? => {}
+            s => return Err(format!("unknown flag '{s}'")),
         }
-        i += 1;
     }
 
-    let tpl = template_path.ok_or("missing template .picta path for batch")?;
+    let tpl = c.input.ok_or("missing template .picta path for batch")?;
     let data = data_path.ok_or("missing --data <rows.jsonl|csv> for batch")?;
-    let out_dir = out_dir.ok_or("missing --out-dir <dir> for batch")?;
+    let out_dir = c.output.take().ok_or("missing --out-dir <dir> for batch")?;
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| format!("failed creating out-dir '{}': {e}", out_dir.display()))?;
 
     let (src, base_dir) = read_input(tpl)?;
     let rows = workflow::load_data_rows(&data)?;
-    let size_override = preset.map(dsl::parse_size_or_preset).transpose()?;
+    let size_override = c.single_size_override()?;
 
     let mut results = Vec::with_capacity(rows.len());
     let mut tiles: Vec<(String, Pixmap)> = Vec::new();
@@ -1016,12 +680,11 @@ fn run_batch(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
                 output: Some(&out_file),
                 debug: None,
                 include_nodes: false,
-                strict,
+                strict: c.strict,
                 size_override,
-                scale,
-                quality,
-                autofix,
-                strip_darkroom: false,
+                scale: c.scale,
+                quality: c.quality,
+                autofix: c.autofix,
                 vars: Some(&row),
             },
         )?;
@@ -1030,7 +693,7 @@ fn run_batch(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
         } else if rep.status == "warning" && overall == "ok" {
             overall = "warning";
         }
-        if contact_sheet.is_some() {
+        if c.contact_sheet.is_some() {
             tiles.push((format!("#{index_str}"), pm));
         }
         results.push(serde_json::json!({
@@ -1046,117 +709,15 @@ fn run_batch(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
         "count": results.len(),
         "items": results,
     });
-    if let Some(sp) = &contact_sheet {
+    if let Some(sp) = &c.contact_sheet {
         if !tiles.is_empty() {
             let sheet = workflow::compose_contact_sheet(&tiles, "Batch Contact Sheet", font_ctx)?;
-            render::save_pixmap_with_quality(&sheet, sp, quality)?;
+            render::save_pixmap_with_quality(&sheet, sp, c.quality)?;
             resp["contact_sheet"] = serde_json::Value::String(sp.display().to_string());
         }
     }
     println!("{}", serde_json::to_string_pretty(&resp).unwrap());
-    Ok(())
-}
-
-fn run_explore(args: &[String], font_ctx: &mut FontCtx) -> Result<(), String> {
-    let mut img_path: Option<&str> = None;
-    let mut title = "静光器物".to_string();
-    let mut subtitle = String::new();
-    let mut output: Option<PathBuf> = None;
-    let mut preset: Option<&str> = None;
-    let mut quality = 90u8;
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--title" => {
-                i += 1;
-                title = args.get(i).ok_or("missing text after --title")?.clone();
-            }
-            "--subtitle" => {
-                i += 1;
-                subtitle = args.get(i).ok_or("missing text after --subtitle")?.clone();
-            }
-            "-o" | "--output" => {
-                i += 1;
-                output = Some(PathBuf::from(args.get(i).ok_or("missing path after -o")?));
-            }
-            "--preset" => {
-                i += 1;
-                preset = Some(args.get(i).map(String::as_str).ok_or("missing preset after --preset")?);
-            }
-            "--quality" => {
-                i += 1;
-                let v = args.get(i).ok_or("missing number after --quality")?;
-                quality = v.parse::<u8>().map_err(|_| format!("invalid --quality '{v}'"))?;
-            }
-            s if s.starts_with('-') => return Err(format!("unknown flag '{s}'")),
-            s => {
-                if img_path.is_some() {
-                    return Err(format!("unexpected argument '{s}'"));
-                }
-                img_path = Some(s);
-            }
-        }
-        i += 1;
-    }
-
-    let img = img_path.ok_or("missing image path for explore")?;
-    let out_path = output.ok_or("missing -o <sheet.png> for explore")?;
-    let size_override = preset.map(dsl::parse_size_or_preset).transpose()?;
-
-    let resp = execute_explore(
-        Path::new(img),
-        &title,
-        &subtitle,
-        &out_path,
-        size_override,
-        quality,
-        font_ctx,
-    )?;
-    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
-    Ok(())
-}
-
-pub fn execute_explore(
-    img_path: &Path,
-    title: &str,
-    subtitle: &str,
-    out_path: &Path,
-    size_override: Option<(u32, u32)>,
-    quality: u8,
-    font_ctx: &mut FontCtx,
-) -> Result<serde_json::Value, String> {
-    let variants = workflow::build_explore_variants(img_path, title, subtitle, size_override)?;
-    let mut tiles = Vec::with_capacity(variants.len());
-    let mut json_variants = Vec::with_capacity(variants.len());
-
-    for (label, dsl_src) in variants {
-        let (rep, pm) = execute_dsl_pixmap(
-            &dsl_src,
-            Path::new("."),
-            font_ctx,
-            RunOptions {
-                autofix: true,
-                ..RunOptions::default()
-            },
-        )?;
-        tiles.push((label.clone(), pm));
-        json_variants.push(serde_json::json!({
-            "label": label,
-            "status": rep.status,
-            "diagnostics": rep.diagnostics,
-            "dsl": dsl_src,
-        }));
-    }
-
-    let sheet = workflow::compose_contact_sheet(&tiles, "Picta Explore — 4 Directions", font_ctx)?;
-    render::save_pixmap_with_quality(&sheet, out_path, quality)?;
-
-    Ok(serde_json::json!({
-        "status": "ok",
-        "contact_sheet": out_path.display().to_string(),
-        "variants": json_variants,
-    }))
+    Ok(overall != "error")
 }
 
 fn run_probe(args: &[String]) -> Result<(), String> {
@@ -1257,7 +818,7 @@ canvas 300x160 #f8fafc
 
         let list = mcp::handle_request(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}), &mut fc)
             .expect("list response");
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 4);
 
         let call = mcp::handle_request(
             &json!({
@@ -1282,7 +843,7 @@ canvas 300x160 #f8fafc
 
     #[test]
     fn img_and_pipe_filters_render_cleanly() {
-        let tmp = env::temp_dir().join("picta_test_fixture.png");
+        let tmp = env::temp_dir().join(format!("{}_{}", std::process::id(), "picta_test_fixture.png"));
         let mut img = image::RgbaImage::new(160, 100);
         for (x, y, p) in img.enumerate_pixels_mut() {
             *p = image::Rgba([(x % 255) as u8, (y % 255) as u8, 200, 255]);
@@ -1432,7 +993,7 @@ canvas 600x360 #f8fafc
     fn focus_auto_and_auto_anchors_avoid_busy_zones_and_siblings() {
         // 400x200 image: bright high-contrast busy subject on the FAR RIGHT (x=280..390),
         // completely calm dark navy on the LEFT & TOP-LEFT.
-        let tmp = env::temp_dir().join("picta_test_focus_auto.png");
+        let tmp = env::temp_dir().join(format!("{}_{}", std::process::id(), "picta_test_focus_auto.png"));
         let mut img = image::RgbaImage::from_pixel(400, 200, image::Rgba([15, 23, 42, 255]));
         for y in 20..180 {
             for x in 280..390 {
@@ -1534,7 +1095,7 @@ canvas 600x260 #0f172a
 
     #[test]
     fn aesthetic_oracle_strict_mode_and_quantitative_fixes() {
-        let tmp = env::temp_dir().join("picta_test_tiny_img.png");
+        let tmp = env::temp_dir().join(format!("{}_{}", std::process::id(), "picta_test_tiny_img.png"));
         let img = image::RgbaImage::from_pixel(40, 40, image::Rgba([56, 189, 248, 255]));
         img.save(&tmp).expect("save tiny fixture");
 
@@ -1706,7 +1267,7 @@ canvas 800x400 #1c1917
 
     #[test]
     fn palette_tokens_resolve_and_preserve_quoted_strings() {
-        let tmp = env::temp_dir().join("picta_test_palette_src.png");
+        let tmp = env::temp_dir().join(format!("{}_{}", std::process::id(), "picta_test_palette_src.png"));
         let mut img = image::RgbaImage::from_pixel(120, 120, image::Rgba([200, 185, 165, 255]));
         for y in 20..50 {
             for x in 20..50 {
@@ -1716,7 +1277,7 @@ canvas 800x400 #1c1917
         img.save(&tmp).expect("save palette fixture");
 
         let dsl = format!(
-            "canvas 600x360 palette(dark)\n  img \"{p}\" fit=cover | fade(left, 0.8, palette(dark, 0.92))\n  col @left margin=36 w=320 gap=12\n    text \"Literal palette(accent) stays text\" size=32 serif weight=light color=#ffffff accent=palette(accent)\n    text \"Harmonized accent & dark surface\" size=16 color=palette(light)\n",
+            "canvas 600x360 palette(dark)\n  img \"{p}\" fit=cover | dim(0.35) | fade(left, 0.85, palette(dark, 0.95))\n  col @left margin=36 w=320 gap=12\n    text \"Literal palette(accent) stays text\" size=32 serif weight=light color=#ffffff accent=palette(accent)\n    text \"Harmonized accent & dark surface\" size=16 color=palette(light)\n",
             p = tmp.display()
         );
         let expanded = probe::resolve_palette_tokens(&dsl, Path::new(".")).expect("palette expand ok");
@@ -1821,7 +1382,7 @@ canvas 900x480 #f4f1ea
         let mut fc = FontCtx::new();
 
         // 1) Busy-right photographic-like image -> photo-editorial-left scaffold
-        let tmp_photo = env::temp_dir().join("picta_test_scaffold_photo.png");
+        let tmp_photo = env::temp_dir().join(format!("{}_{}", std::process::id(), "picta_test_scaffold_photo.png"));
         let mut photo = image::RgbaImage::from_pixel(600, 400, image::Rgba([45, 42, 38, 255]));
         for y in 40..360 {
             for x in 320..560 {
@@ -1845,7 +1406,7 @@ canvas 900x480 #f4f1ea
         assert_eq!(p_exec.status, "ok", "photo scaffold diags: {:?}", p_exec.diagnostics);
 
         // 2) Clean graphic reference -> graphic scaffold
-        let tmp_gfx = env::temp_dir().join("picta_test_scaffold_gfx.png");
+        let tmp_gfx = env::temp_dir().join(format!("{}_{}", std::process::id(), "picta_test_scaffold_gfx.png"));
         let gfx = image::RgbaImage::from_pixel(640, 400, image::Rgba([244, 241, 234, 255]));
         gfx.save(&tmp_gfx).expect("save graphic fixture");
 
@@ -1910,7 +1471,7 @@ canvas poster #d8dce0
         assert_eq!(dsl::parse_size_or_preset("portrait").unwrap(), (1080, 1350));
         assert_eq!(dsl::parse_size_or_preset("a4").unwrap(), (1240, 1754));
 
-        let tmp = env::temp_dir().join("picta_test_vertical_scaffold.png");
+        let tmp = env::temp_dir().join(format!("{}_{}", std::process::id(), "picta_test_vertical_scaffold.png"));
         let img = image::RgbaImage::from_pixel(600, 800, image::Rgba([210, 215, 220, 255]));
         img.save(&tmp).expect("save fixture");
         for style in ["vertical", "cinema"] {
@@ -1959,7 +1520,7 @@ canvas 800x480 #f4f1ea
 
     #[test]
     fn pangu_spacing_outline_blend_rotate_and_darkroom_filters() {
-        let tmp = env::temp_dir().join("picta_test_v04_darkroom.png");
+        let tmp = env::temp_dir().join(format!("{}_{}", std::process::id(), "picta_test_v04_darkroom.png"));
         let mut img = image::RgbaImage::new(240, 160);
         for (x, y, p) in img.enumerate_pixels_mut() {
             *p = image::Rgba([((x * 2) % 255) as u8, ((y * 2) % 255) as u8, 160, 255]);
@@ -1969,7 +1530,7 @@ canvas 800x480 #f4f1ea
         let dsl = format!(
             r#"
 canvas 900x520 #141923
-  img "{p}" fit=cover | duotone(#141923, #e6dccb) | contrast(1.1) | saturate(1.1) | warmth(0.15) | vignette(0.45)
+  img "{p}" fit=cover | duotone(#141923, #e6dccb) | contrast(1.1) | saturate(1.1) | warmth(0.15) | vignette(0.45) | dim(0.45)
   text "中文2026测试" id=pangu_on @top-left margin=36 size=32 color=#f7f4ee
   text "中文2026测试" id=pangu_off @top-left margin=92,36 size=32 raw color=#f7f4ee
   text "HOLLOW" @center size=84 bold outline=#f7f4ee:2 blend=screen
@@ -1994,8 +1555,8 @@ canvas 900x520 #141923
     fn scale_and_multiformat_export_jpg_webp() {
         let dsl = "canvas 400x240 #1c1917\n  text \"Retina 2x Export\" @center size=28 serif light color=#f7f4ee\n";
         let mut fc = FontCtx::new();
-        let jpg_path = env::temp_dir().join("picta_test_out_2x.jpg");
-        let webp_path = env::temp_dir().join("picta_test_out_1x.webp");
+        let jpg_path = env::temp_dir().join(format!("{}_{}", std::process::id(), "picta_test_out_2x.jpg"));
+        let webp_path = env::temp_dir().join(format!("{}_{}", std::process::id(), "picta_test_out_1x.webp"));
 
         let rep_2x = execute_dsl(
             dsl,
@@ -2030,7 +1591,7 @@ canvas 900x520 #141923
     }
 
     #[test]
-    fn templates_multipage_autofix_and_explore() {
+    fn templates_multipage_autofix_and_batch() {
         // 1) Templates + multi-page splitting
         let multi = r#"
 let bg = #18181b
@@ -2061,29 +1622,10 @@ canvas 520x240 #f8fafc
         assert_eq!(after.status, "ok", "autofix should heal warnings: {:?}", after.diagnostics);
         assert!(after.autofixes.as_ref().map(|v| !v.is_empty()).unwrap_or(false));
 
-        // 3) Explore generates 4 variants + contact sheet
-        let tmp_photo = env::temp_dir().join("picta_test_explore_src.png");
-        let sheet_out = env::temp_dir().join("picta_test_explore_sheet.png");
-        let mut photo = image::RgbaImage::from_pixel(400, 300, image::Rgba([40, 44, 52, 255]));
-        for y in 40..260 {
-            for x in 220..360 {
-                photo.put_pixel(x, y, image::Rgba([220, 170, 110, 255]));
-            }
-        }
-        photo.save(&tmp_photo).unwrap();
-
-        let exp = execute_explore(&tmp_photo, "光影器物", "2026 秋季展", &sheet_out, None, 90, &mut fc)
-            .expect("explore ok");
-        assert_eq!(exp["status"], "ok");
-        assert_eq!(exp["variants"].as_array().unwrap().len(), 4);
-        assert!(sheet_out.exists());
-
-        let _ = std::fs::remove_file(&tmp_photo);
-        let _ = std::fs::remove_file(&sheet_out);
-
-        // 4) CSV & JSONL batch data loader
-        let csv_p = env::temp_dir().join("picta_test_batch.csv");
-        let jsonl_p = env::temp_dir().join("picta_test_batch.jsonl");
+        // 3) CSV & JSONL batch data loader
+        let pid = std::process::id();
+        let csv_p = env::temp_dir().join(format!("picta_test_batch_{pid}.csv"));
+        let jsonl_p = env::temp_dir().join(format!("picta_test_batch_{pid}.jsonl"));
         std::fs::write(&csv_p, "ep,title\n01,\"First, Episode\"\n02,Second\n").unwrap();
         std::fs::write(&jsonl_p, "{\"ep\":\"01\",\"title\":\"Alpha\"}\n{\"ep\":\"02\",\"title\":\"Beta\"}\n").unwrap();
         let csv_rows = workflow::load_data_rows(&csv_p).unwrap();
@@ -2098,8 +1640,8 @@ canvas 520x240 #f8fafc
 
     #[test]
     fn ps_compositor_skew_radial_grad_text_darkroom_and_cutout_render_cleanly() {
-        let tmp_key = env::temp_dir().join("picta_test_chroma_key.png");
-        let tmp_mask = env::temp_dir().join("picta_test_mask_img.png");
+        let tmp_key = env::temp_dir().join(format!("{}_{}", std::process::id(), "picta_test_chroma_key.png"));
+        let tmp_mask = env::temp_dir().join(format!("{}_{}", std::process::id(), "picta_test_mask_img.png"));
 
         // Red circle on solid #00ff00 green screen
         let mut key_img = image::RgbaImage::from_pixel(120, 120, image::Rgba([0, 255, 0, 255]));
@@ -2142,10 +1684,10 @@ canvas 600x400 radial(#1e293b, #07090d, 0.5, 0.5, 0.85)
     #[test]
     fn adjust_clipping_masks_darkroom_tweak_and_mcp_guardrail() {
         // 1) Global adjust layer + fill_img text clipping mask + clip-prev + levels/vibrance/sharpen + blend=difference
-        let tmp_img = env::temp_dir().join("picta_test_v06_tex.png");
+        let tmp_img = env::temp_dir().join(format!("{}_{}", std::process::id(), "picta_test_v06_tex.png"));
         let mut img = image::RgbaImage::new(200, 120);
         for (x, y, p) in img.enumerate_pixels_mut() {
-            *p = image::Rgba([(x % 255) as u8, ((y * 2) % 255) as u8, 220, 255]);
+            *p = image::Rgba([(140 + (x / 2)) as u8, (150 + (y / 2)) as u8, 240, 255]);
         }
         img.save(&tmp_img).unwrap();
 
@@ -2222,331 +1764,281 @@ canvas 700x400 #0e1116
         .expect("mcp guardrail resp");
         assert_eq!(blocked["result"]["isError"], true);
         assert!(blocked["result"]["content"][0]["text"].as_str().unwrap().contains("outside allowed MCP --root"));
-
-        // 4) Studio base64 encoder + PNG iTXt picta_dsl metadata roundtrip
-        assert_eq!(studio::base64_encode(b"Picta"), "UGljdGE=");
-        let meta_png = env::temp_dir().join("picta_test_embedded_dsl.png");
-        let meta_dsl = "canvas 320x180 #18181b\n  text \"中文嵌入测试\" @center size=28 color=#ffffff\n";
-        let mrep = execute_dsl(
-            meta_dsl,
-            Path::new("."),
-            &mut fc,
-            RunOptions { output: Some(&meta_png), ..RunOptions::default() },
-        )
-        .expect("png meta save ok");
-        assert_eq!(mrep.status, "ok");
-        // Verify the PNG is still 100% valid for standard decoders AND recovers exact UTF-8 DSL
-        assert_eq!(image::image_dimensions(&meta_png).unwrap(), (320, 180));
-        let raw_png = std::fs::read(&meta_png).unwrap();
-        let extracted = render::extract_png_dsl(&raw_png).expect("must extract embedded picta_dsl");
-        assert_eq!(extracted, meta_dsl.trim_end());
-        let _ = std::fs::remove_file(&meta_png);
     }
 
     #[test]
-    fn darkroom_v07_color_math_filters_lut_masks_perspective_and_probe() {
-        // 1) Exact sRGB <-> Linear <-> OkLab <-> OkLCh round-trip accuracy
-        for &(r, g, b) in &[(0.0f32, 0.0, 0.0), (1.0, 1.0, 1.0), (0.82, 0.41, 0.18), (0.15, 0.62, 0.78)] {
-            let lr = darkroom::srgb_to_linear(r);
-            let lg = darkroom::srgb_to_linear(g);
-            let lb = darkroom::srgb_to_linear(b);
-            assert!((darkroom::linear_to_srgb(lr) - r).abs() < 1e-4);
-            let (l, a, bk) = darkroom::linear_to_oklab(lr, lg, lb);
-            let (l2, c, h) = darkroom::oklab_to_oklch(l, a, bk);
-            let (l3, a2, b2) = darkroom::oklch_to_oklab(l2, c, h);
-            let (rr, gg, bb) = darkroom::oklab_to_linear(l3, a2, b2);
-            assert!((rr - lr).abs() < 1e-4 && (gg - lg).abs() < 1e-4 && (bb - lb).abs() < 1e-4);
-        }
-
-        // 2) Neutral identity test across all new darkroom & geometric filters
-        let tmp_dir = env::temp_dir();
-        let src_png = tmp_dir.join("picta_v07_src.png");
-        let ref_png = tmp_dir.join("picta_v07_ref.png");
-        let lut_path = tmp_dir.join("picta_v07_swap.cube");
-        let studio_png = tmp_dir.join("picta_v07_studio.png");
-
-        let mut img = image::RgbaImage::new(96, 64);
-        for (x, y, p) in img.enumerate_pixels_mut() {
-            // Left half dark shadow (45), right half bright sky (210)
-            let v = if x < 48 { 45 } else { 210 };
-            let r = (v + (y % 12) as u8).min(255);
-            *p = image::Rgba([r, v, (v as i32 - 15).clamp(0, 255) as u8, 255]);
-        }
-        img.save(&src_png).unwrap();
-
-        // Warm golden reference for color_match
-        let mut ref_img = image::RgbaImage::new(64, 64);
-        for (x, y, p) in ref_img.enumerate_pixels_mut() {
-            *p = image::Rgba([220u8.saturating_sub((x / 4) as u8), 165u8.saturating_sub((y / 6) as u8), 95, 255]);
-        }
-        ref_img.save(&ref_png).unwrap();
-
-        // Valid 2x2x2 3D .cube LUT that swaps R and B channels
-        let cube_src = "\
-TITLE \"SwapRB\"
-LUT_3D_SIZE 2
-0.0 0.0 0.0
-0.0 0.0 1.0
-0.0 1.0 0.0
-0.0 1.0 1.0
-1.0 0.0 0.0
-1.0 0.0 1.0
-1.0 1.0 0.0
-1.0 1.0 1.0
-";
-        std::fs::write(&lut_path, cube_src).unwrap();
-
-        // Solid studio background (#e6e6e6) with dark crimson centered subject for auto_cutout
-        let mut st_img = image::RgbaImage::new(80, 80);
-        for (x, y, p) in st_img.enumerate_pixels_mut() {
-            let inside = x >= 24 && x < 56 && y >= 24 && y < 56;
-            *p = if inside { image::Rgba([160, 35, 45, 255]) } else { image::Rgba([230, 230, 230, 255]) };
-        }
-        st_img.save(&studio_png).unwrap();
-
+    fn oracle_p0_alpha_gradient_split_backdrop_scale_and_exit_code() {
         let mut fc = FontCtx::new();
-        let base_dsl = format!("canvas 96x64 #000000\n  img \"{}\" fit=fill\n", src_png.display());
-        let id_dsl = format!(
-            "canvas 96x64 #000000\n  img \"{}\" fit=fill | exposure(0) | highlights(0) | shadows(0) | whites(0) | blacks(0) | wb(0, 0) | hsl(red, 0, 0, 0) | curve(0:0, 1:1) | clarity(0) | dehaze(0) | lens(0) | perspective(0,0, 1,0, 1,1, 0,1)\n",
-            src_png.display()
+
+        // 1) Translucent text (#ffffff40 on #0f172a -> effective ~2.1:1 < 3.0) must fail text_contrast
+        let alpha_dsl = "canvas 600x200 #0f172a\n  text \"FADED ALPHA\" @center size=40 color=#ffffff40\n";
+        let rep = execute_dsl(alpha_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        assert!(
+            rep.diagnostics.iter().any(|d| d.rule == "text_contrast" && d.detail.contains("effective alpha")),
+            "expected alpha contrast warning, got: {:?}",
+            rep.diagnostics
         );
-        let (_, pm_base) = execute_dsl_pixmap(&base_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
-        let (_, pm_id) = execute_dsl_pixmap(&id_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
-        for (a, b) in pm_base.pixels().iter().zip(pm_id.pixels().iter()) {
-            assert!((a.red() as i32 - b.red() as i32).abs() <= 1);
-            assert!((a.green() as i32 - b.green() as i32).abs() <= 1);
-            assert!((a.blue() as i32 - b.blue() as i32).abs() <= 1);
+
+        // 2) Node-level | opacity(0.25) on text must also fail text_contrast
+        let op_dsl = "canvas 600x200 #0f172a\n  text \"OPACITY FILTER\" @center size=40 color=#ffffff | opacity(0.25)\n";
+        let rep = execute_dsl(op_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        assert!(
+            rep.diagnostics.iter().any(|d| d.rule == "text_contrast"),
+            "expected opacity contrast warning, got: {:?}",
+            rep.diagnostics
+        );
+
+        // 3) Gradient text grad(#000000, #ffffff, 90) on white must fail text_contrast on worst stop
+        let grad_dsl = "canvas 600x200 #ffffff\n  text \"GRADIENT TEXT\" @center size=40 color=grad(#000000, #ffffff, 90)\n";
+        let rep = execute_dsl(grad_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        assert!(
+            rep.diagnostics.iter().any(|d| d.rule == "text_contrast"),
+            "expected gradient worst-stop contrast warning, got: {:?}",
+            rep.diagnostics
+        );
+
+        // 4) Split light/dark backdrop (left dark, right bright white) with white text must fail via p85 quantile
+        let split_dsl = "\
+canvas 600x200 #0f172a
+  rect @right w=300 h=200 bg=#ffffff decorative
+  text \"HALF INVISIBLE HEADLINE\" @center size=36 bold color=#ffffff
+";
+        let rep = execute_dsl(split_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        assert!(
+            rep.diagnostics.iter().any(|d| d.rule == "text_contrast"),
+            "expected split-backdrop contrast warning, got: {:?}",
+            rep.diagnostics
+        );
+
+        // 5) --scale 2 Retina export must NOT falsely trigger upscale_blur on a crisp 1x image,
+        //    while genuinely upscaled low-res image at 1x still triggers upscale_blur.
+        let tmp_dir = env::temp_dir();
+        let crisp_png = tmp_dir.join(format!("picta_p0_crisp_{}.png", std::process::id()));
+        let mut img = image::RgbaImage::new(600, 300);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgba([20, ((x / 4) % 40) as u8, ((y / 4) % 60) as u8, 255]);
         }
-
-        // 3) Directional checks: exposure, shadows, lut R<->B swap, local mask_linear, color_match, perspective, auto_cutout
-        let exp_dsl = format!("canvas 96x64 #000000\n  img \"{}\" fit=fill | exposure(1.0)\n", src_png.display());
-        let (_, pm_exp) = execute_dsl_pixmap(&exp_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
-        let idx_dark = 32 * 96 + 20;
-        assert!(pm_exp.pixels()[idx_dark].green() >= pm_base.pixels()[idx_dark].green() + 18);
-
-        let sh_dsl = format!("canvas 96x64 #000000\n  img \"{}\" fit=fill | shadows(0.7)\n", src_png.display());
-        let (_, pm_sh) = execute_dsl_pixmap(&sh_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
-        let idx_sky = 32 * 96 + 76;
-        assert!(pm_sh.pixels()[idx_dark].green() >= pm_base.pixels()[idx_dark].green() + 12);
-        assert!((pm_sh.pixels()[idx_sky].green() as i32 - pm_base.pixels()[idx_sky].green() as i32).abs() <= 8);
-
-        // 3D LUT R<->B swap check on solid red-ish pixel
-        let lut_dsl = format!(
-            "canvas 40x40 #dc3c28\n  adjust | lut(\"{}\", 1.0)\n",
-            lut_path.display()
+        img.save(&crisp_png).unwrap();
+        let crisp_dsl = format!(
+            "canvas 600x300 #0f172a\n  img \"{}\" fit=cover\n  text \"RETINA\" @center size=44 bold color=#ffffff\n",
+            crisp_png.display()
         );
-        let (_, pm_lut) = execute_dsl_pixmap(&lut_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
-        let p_mid = pm_lut.pixels()[20 * 40 + 20];
-        assert!(p_mid.blue() > 200 && p_mid.red() < 60, "expected R<->B swap, got {:?}", p_mid);
-
-        // Local mask_linear on adjust leaves bottom untouched while darkening top
-        let mask_dsl = "canvas 80x80 #909090\n  adjust | mask_linear(0.5, 0.0, 0.5, 0.5) | exposure(-1.5)\n";
-        let (_, pm_mask) = execute_dsl_pixmap(mask_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
-        let top_l = pm_mask.pixels()[4 * 80 + 40].red();
-        let bot_l = pm_mask.pixels()[72 * 80 + 40].red();
-        assert!(bot_l >= 140 && top_l + 30 < bot_l, "top={top_l}, bot={bot_l}");
-
-        // Studio compare strip_darkroom returns original ungraded pixels
-        let (_, pm_before) = execute_dsl_pixmap(
-            mask_dsl,
+        let rep2x = execute_dsl(
+            &crisp_dsl,
             Path::new("."),
             &mut fc,
-            RunOptions { strip_darkroom: true, ..RunOptions::default() },
+            RunOptions { scale: 2.0, strict: true, ..RunOptions::default() },
         )
         .unwrap();
-        assert_eq!(pm_before.pixels()[4 * 80 + 40].red(), 0x90);
-
-        // Color match warms a neutral gray canvas toward golden reference
-        let cm_dsl = format!(
-            "canvas 64x64 #808080\n  adjust | color_match(\"{}\", 0.85)\n",
-            ref_png.display()
+        assert!(
+            !rep2x.diagnostics.iter().any(|d| d.rule == "upscale_blur"),
+            "2x Retina export must not false-warn upscale_blur: {:?}",
+            rep2x.diagnostics
         );
-        let (_, pm_cm) = execute_dsl_pixmap(&cm_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
-        let cp = pm_cm.pixels()[32 * 64 + 32];
-        assert!(cp.red() > cp.blue() + 20, "expected warm shift, got {:?}", cp);
+        let _ = std::fs::remove_file(&crisp_png);
 
-        // Perspective warp keeps center opaque and clips corner outside shrunken quad
-        let persp_dsl = "canvas 100x100 #00000000\n  rect @center w=100 h=100 bg=#ff3344 | perspective(0.2,0.1, 0.85,0.15, 0.9,0.9, 0.1,0.85)\n";
-        let (_, pm_persp) = execute_dsl_pixmap(persp_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
-        assert_eq!(pm_persp.pixels()[0].alpha(), 0);
-        assert!(pm_persp.pixels()[50 * 100 + 50].alpha() > 240);
+        // 6) CLI exit code reflects status == "error" (returns Ok(false) -> exit(1))
+        let blank_file = tmp_dir.join(format!("picta_p0_blank_{}.picta", std::process::id()));
+        std::fs::write(&blank_file, "canvas 200x100 #111111\n").unwrap();
+        let ok = run_inspect(&[blank_file.display().to_string()], &mut fc).unwrap();
+        assert!(!ok, "blank canvas error report must signal non-zero exit");
 
-        // Auto cutout removes solid studio border and preserves subject center
-        let cut_dsl = format!("canvas 80x80 #00000000\n  img \"{}\" fit=fill | auto_cutout(0.22, 0.15)\n", studio_png.display());
-        let (_, pm_cut) = execute_dsl_pixmap(&cut_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
-        assert!(pm_cut.pixels()[2 * 80 + 2].alpha() < 20, "border should be transparent");
-        assert!(pm_cut.pixels()[40 * 80 + 40].alpha() > 235, "subject center should stay opaque");
-
-        // Denoise reduces synthetic chroma speckle while keeping step edge sharp
-        let mut noisy = image::RgbaImage::new(64, 64);
-        for (x, y, p) in noisy.enumerate_pixels_mut() {
-            let base = if x < 32 { 60i32 } else { 190i32 };
-            let sign = if (x + y) % 2 == 0 { 32 } else { -32 };
-            *p = image::Rgba([(base + sign).clamp(0, 255) as u8, base as u8, (base - sign).clamp(0, 255) as u8, 255]);
-        }
-        let noisy_png = tmp_dir.join("picta_v07_noisy.png");
-        noisy.save(&noisy_png).unwrap();
-        let dn_dsl = format!("canvas 64x64 #000\n  img \"{}\" fit=fill | denoise(0.85, 0.2)\n", noisy_png.display());
-        let (_, pm_dn) = execute_dsl_pixmap(&dn_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
-        let p_left = pm_dn.pixels()[32 * 64 + 16];
-        let p_right = pm_dn.pixels()[32 * 64 + 48];
-        assert!((p_left.red() as i32 - p_left.blue() as i32).abs() < 20, "chroma noise should collapse");
-        assert!(p_right.green() > p_left.green() + 90, "step edge should stay crisp");
-
-        // Dehaze + probe tone diagnosis + histogram
-        let mut hazy = image::RgbaImage::new(64, 64);
-        for (x, _y, p) in hazy.enumerate_pixels_mut() {
-            let v = (75 + (x as u32 * 50 / 64)) as u8;
-            *p = image::Rgba([v, v, (v + 16).min(255), 255]);
-        }
-        let hazy_png = tmp_dir.join("picta_v07_hazy.png");
-        hazy.save(&hazy_png).unwrap();
-        let probe_rep = probe::probe_image(&hazy_png).unwrap();
-        assert!(probe_rep.tone.haze_score > 0.2, "expected haze detected: {:?}", probe_rep.tone);
-        assert!(!probe_rep.tone.suggested_adjust.is_empty());
-
-        let hist = darkroom::compute_histogram(&pm_exp);
-        assert_eq!(hist.l.len(), 64);
-        assert!(hist.l.iter().copied().max().unwrap_or(0) > 0);
-
-        // Full end-to-end look + split_tone + hsl + auto_tone + mask_skin + mask_radial render
-        let full_dsl = format!(
-            r#"
-canvas 120x80 #0f1115
-  img "{}" fit=cover | auto_tone(0.6) | wb(0.1, 0.02) | hsl(orange, 4, 0.1, 0.05) | split_tone(#1e3a5f, #f5d0a9, 0.0, 0.3) | clarity(0.2) | dehaze(0.2) | look(chrome, 0.7) | dim(0.55)
-  adjust | mask_radial(0.5, 0.5, 0.45, 0.45, 0.4, invert) | exposure(-0.35)
-  adjust | mask_skin() | denoise(0.3, 0.25)
-  text "DARKROOM" @center size=16 color=#f8fafc
-"#,
-            src_png.display()
+        // 7) Container-level | opacity() / alpha= must propagate to child text contrast:
+        //    (a) white text in col | opacity(0.4) over white canvas must fail (no false negative)
+        let cont_fn = "\
+canvas 600x200 #ffffff
+  rect @top-left margin=8 w=20 h=20 bg=#2563eb decorative
+  col @center | opacity(0.4)
+    text \"INVISIBLE WHITE\" size=40 bold color=#ffffff
+";
+        let rep = execute_dsl(cont_fn, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        assert!(
+            rep.diagnostics.iter().any(|d| d.rule == "text_contrast"),
+            "container opacity(0.4) white-on-white must fail text_contrast: {:?}",
+            rep.diagnostics
         );
-        let rep = execute_dsl(&full_dsl, Path::new("."), &mut fc, RunOptions { strict: true, ..RunOptions::default() }).unwrap();
-        assert_eq!(rep.status, "ok", "diags: {:?}", rep.diagnostics);
 
-        for p in [src_png, ref_png, lut_path, studio_png, noisy_png, hazy_png] {
-            let _ = std::fs::remove_file(p);
-        }
-    }
-
-    #[test]
-    fn timeline_v08_easing_transitions_typewriter_storyboard_asset_guard_and_ffmpeg_mp4() {
-        use timeline::{Ease, TransitionKind};
-
-        // 1) Easing & spring boundary + overshoot checks
-        for ease in [Ease::Linear, Ease::EaseIn, Ease::EaseOut, Ease::EaseInOut, Ease::ExpoOut, Ease::BackOut, Ease::Spring] {
-            assert!((ease.eval(0.0) - 0.0).abs() < 1e-4, "{ease:?} at 0");
-            assert!((ease.eval(1.0) - 1.0).abs() < 1e-4, "{ease:?} at 1");
-        }
-        assert!(Ease::Spring.eval(0.45) > 0.95);
-        assert!(Ease::BackOut.eval(0.6) > 1.0);
-
-        // 2) Timeline parsing, scene transition overlap timing, CJK typewriter & storyboard
-        let tl_dsl = r#"
-timeline 480x270 fps=15 #0d1016
-  scene "Intro" 1.2s camera=zoom(1.0->1.08)
-    rect @center w=420 h=180 bg=#1e293b r=16 in=0s..1.2s anim=zoom(0.3s, spring, 0.9)
-    text "纯Rust引擎" @center size=36 bold color=#f8fafc in=0.1s..1.2s anim=typewriter(0.5s)
-  scene "Reveal" 1.2s transition=push-left(0.3s)
-    rect @center w=400 h=160 bg=#0f172a r=16
-    text "MOTION READY" @center size=32 bold color=#38bdf8 in=0.1s..1.2s anim=reveal-left(0.4s, expo-out) tx=(0->24 @ 0.2s..0.9s, ease-out)
-  adjust | vibrance(0.1)
-"#;
-        assert!(timeline::is_timeline_dsl(tl_dsl));
-        let doc = timeline::parse_timeline(tl_dsl, &HashMap::new()).expect("parse timeline ok");
-        assert_eq!(doc.scenes.len(), 2);
-        assert!((doc.duration - 2.1).abs() < 0.02, "expected overlap 1.2+1.2-0.3=2.1, got {}", doc.duration);
-
-        let mut fc = FontCtx::new();
-        // Mid-typewriter CJK check (must not panic on UTF-8 char boundaries!)
-        let (rep_mid, pm_mid, sum) =
-            timeline::render_timeline_frame_at(tl_dsl, Path::new("."), 0.35, None, 1.0, true, false, false, None, &mut fc)
-                .expect("frame render ok");
-        assert_eq!(rep_mid.status, "ok");
-        assert_eq!(pm_mid.width(), 480);
-        assert_eq!(sum.scenes.len(), 2);
-
-        // Storyboard 4-tile contact sheet
-        let (sb_rep, sb_pm) =
-            timeline::render_timeline_storyboard(tl_dsl, Path::new("."), 4, None, false, None, &mut fc)
-                .expect("storyboard ok");
-        assert_eq!(sb_rep["frames"].as_array().unwrap().len(), 4);
-        assert!(sb_pm.width() > 480);
-
-        // Transition blend check
-        let mut a = Pixmap::new(64, 64).unwrap();
-        a.fill(tiny_skia::Color::from_rgba8(220, 40, 40, 255));
-        let mut b = Pixmap::new(64, 64).unwrap();
-        b.fill(tiny_skia::Color::from_rgba8(40, 80, 220, 255));
-        let mid_fade = timeline::blend_transition(&a, &b, TransitionKind::Fade, 0.5).unwrap();
-        let p = mid_fade.pixels()[32 * 64 + 32];
-        assert!(p.red() > 80 && p.blue() > 80, "expected blended color, got {:?}", p);
-        let mid_wipe = timeline::blend_transition(&a, &b, TransitionKind::WipeLeft, 0.5).unwrap();
-        assert!(mid_wipe.pixels()[32 * 64 + 8].blue() > 180);
-        assert!(mid_wipe.pixels()[32 * 64 + 56].red() > 180);
-
-        // 3) Studio /api/asset path-traversal sandbox check
-        let root_tmp = env::temp_dir();
-        assert!(studio::resolve_safe_asset(&root_tmp, "../../../etc/hosts").is_err());
-
-        // 4) Real end-to-end ffmpeg video clip + audio track -> MP4 export (runs when ffmpeg is on PATH)
-        let has_ffmpeg = std::process::Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if has_ffmpeg {
-            let clip_mp4 = root_tmp.join("picta_v08_test_clip.mp4");
-            let bgm_wav = root_tmp.join("picta_v08_test_bgm.wav");
-            let out_mp4 = root_tmp.join("picta_v08_test_out.mp4");
-
-            let mk_v = std::process::Command::new("ffmpeg")
-                .args(["-y", "-v", "error", "-f", "lavfi", "-i", "color=c=#22c55e:s=160x90:d=1.0:r=15", "-pix_fmt", "yuv420p"])
-                .arg(&clip_mp4)
-                .status()
-                .unwrap();
-            let mk_a = std::process::Command::new("ffmpeg")
-                .args(["-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1.2"])
-                .arg(&bgm_wav)
-                .status()
-                .unwrap();
-            assert!(mk_v.success() && mk_a.success());
-
-            let media_dsl = format!(
-                r#"
-timeline 320x180 fps=15 #0b0d12
-  audio "{bgm}" at=0s vol=0.4 fade-in=0.1s fade-out=0.2s
-  scene "Clip" 0.8s
-    video "{clip}" fit=cover trim=0s..0.8s | contrast(1.1)
-    text "VIDEO+AUDIO" @center size=24 bold color=#ffffff in=0.1s..0.8s anim=fade(0.2s)
-  scene "End" 0.6s transition=fade(0.2s)
-    text "DONE" @center size=32 bold color=#38bdf8
-"#,
-                bgm = bgm_wav.display(),
-                clip = clip_mp4.display(),
+        //    (b) black text in col | opacity(0.6) and col alpha=0.6 over white canvas (~5.7:1) must pass (no false positive)
+        for cont_fp in [
+            "canvas 600x200 #ffffff\n  col @center | opacity(0.6)\n    text \"READABLE BLACK\" size=36 bold color=#000000\n",
+            "canvas 600x200 #ffffff\n  col @center alpha=0.6\n    text \"READABLE ALPHA\" size=36 bold color=#000000\n",
+        ] {
+            let rep = execute_dsl(cont_fp, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+            assert!(
+                !rep.diagnostics.iter().any(|d| d.rule == "text_contrast"),
+                "container 0.6 black-on-white must pass text_contrast: {:?}",
+                rep.diagnostics
             );
-            let exp = timeline::render_timeline_to_file(
-                &media_dsl,
-                Path::new("."),
-                &out_mp4,
-                &timeline::ExportOptions { draft: true, ..timeline::ExportOptions::default() },
-                None,
-            )
-            .expect("ffmpeg mp4 export ok");
-            assert_eq!(exp["status"], "ok");
-            assert!(std::fs::metadata(&out_mp4).unwrap().len() > 2000);
+        }
 
-            // Verify output MP4 contains both a valid video stream and an audio stream
-            let probe_streams = std::process::Command::new("ffprobe")
-                .args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0"])
-                .arg(&out_mp4)
-                .output()
-                .unwrap();
-            let st_txt = String::from_utf8_lossy(&probe_streams.stdout);
-            assert!(st_txt.contains("video") && st_txt.contains("audio"), "streams: {st_txt}");
+        // 8) Post-filter color shift on text (e.g. | exposure(4) washing dark gray into white) must fail text_contrast
+        let exp_dsl = "canvas 600x200 #ffffff\n  text \"WASHED OUT\" @center size=40 bold color=#333333 | exposure(4)\n";
+        let rep = execute_dsl(exp_dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        assert!(
+            rep.diagnostics.iter().any(|d| d.rule == "text_contrast"),
+            "exposure(4) washed-out text must fail text_contrast: {:?}",
+            rep.diagnostics
+        );
 
-            for p in [clip_mp4, bgm_wav, out_mp4] {
-                let _ = std::fs::remove_file(p);
-            }
+        // 9) Subcommand CLI flags must reject unsupported flags (e.g., inspect -o) instead of silently dropping them
+        let err = run_inspect(
+            &[blank_file.display().to_string(), "-o".into(), "/tmp/should_reject.png".into()],
+            &mut fc,
+        );
+        assert!(err.is_err(), "inspect must reject unsupported -o flag");
+        let _ = std::fs::remove_file(&blank_file);
+
+        // 10) Opaque-bg container + opacity/alpha/scrim (P1-1): real final pixel contrast
+        for dsl in [
+            "canvas 600x300 #ffffff\n  col @center pad=20 bg=#000000 | opacity(0.5)\n    text \"White on black\" size=20 color=#ffffff\n",
+            "canvas 600x300 #ffffff\n  col @center pad=20 bg=#000000 alpha=0.5\n    text \"White on black\" size=20 color=#ffffff\n",
+            "canvas 600x300 #ffffff\n  col @center pad=20 bg=#000000 | opacity(0.4)\n    text \"Large White\" size=28 bold color=#ffffff\n",
+            "canvas 600x300 #ffffff\n  col @center | opacity(0.5)\n    text \"Scrim Faded\" size=28 bold color=#ffffff | scrim(auto)\n",
+        ] {
+            let rep = execute_dsl(dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+            assert!(
+                rep.diagnostics.iter().any(|d| d.rule == "text_contrast"),
+                "expected opaque-bg/scrim opacity contrast warning for:\n{dsl}\ngot: {:?}",
+                rep.diagnostics
+            );
+        }
+
+        // 11) All post-filters on text (levels/contrast/fade/gradient_map/duotone/grayscale Rec.709)
+        for dsl in [
+            "canvas 600x200 #ffffff\n  text \"Levels\" @center size=24 color=#000000 | levels(0, 1.0, 1.0, 0.6, 1.0)\n",
+            "canvas 600x200 #ffffff\n  text \"Contrast0\" @center size=20 color=#000000 | contrast(0)\n",
+            "canvas 600x200 #ffffff\n  text \"Faded\" @center size=24 color=#000000 | fade(bottom, 1.0, #ffffff)\n",
+            "canvas 600x200 #ffffff\n  rect @top-left margin=8 w=20 h=20 bg=#2563eb decorative\n  text \"Blanked\" @center size=28 bold color=#000000 | gradient_map(#ffffff, #ffffff)\n",
+            "canvas 600x200 #ffffff\n  rect @top-left margin=8 w=20 h=20 bg=#2563eb decorative\n  text \"Duotone\" @center size=28 bold color=#000000 | duotone(#ffffff, #ffffff)\n",
+        ] {
+            let rep = execute_dsl(dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+            assert!(
+                rep.diagnostics.iter().any(|d| d.rule == "text_contrast"),
+                "expected post-filter text_contrast warning for:\n{dsl}\ngot: {:?}",
+                rep.diagnostics
+            );
+        }
+        // Grayscale uses Rec.709 (#00ff00 -> #b6b6b6 on #303030 = 6.51:1 >= 4.5, must NOT false-warn)
+        let gray_ok = "canvas 600x200 #303030\n  text \"GREEN GRAY\" @center size=20 color=#00ff00 | grayscale\n";
+        let rep = execute_dsl(gray_ok, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        assert!(
+            !rep.diagnostics.iter().any(|d| d.rule == "text_contrast"),
+            "Rec.709 grayscale green on #303030 must pass: {:?}",
+            rep.diagnostics
+        );
+
+        // 12) Transform-shifted container (tx=320 moves white text off black half onto white half -> must fail)
+        let shifted = "\
+canvas 600x300 #ffffff
+  rect @top-left margin=0 w=300 h=300 bg=#000000 decorative
+  col @top-left margin=20 w=200 h=80 tx=320
+    text \"MOVED WHITE\" size=28 color=#ffffff bold
+";
+        let rep = execute_dsl(shifted, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        assert!(
+            rep.diagnostics.iter().any(|d| d.rule == "text_contrast"),
+            "tx-shifted white text over white half must fail text_contrast: {:?}",
+            rep.diagnostics
+        );
+
+        // 13) Text color filter + scrim(auto) must pick dark scrim for lightened text & keep scrim untinted -> ok
+        let tinted_scrim = "canvas 600x200 #ffffff\n  text \"Tinted\" @center size=20 color=#000000 | tint(#a0a0a0, 1.0) | scrim(auto)\n";
+        let rep = execute_dsl(tinted_scrim, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        assert!(
+            !rep.diagnostics.iter().any(|d| d.rule == "text_contrast"),
+            "tinted text with deferred scrim(auto) must pass: {:?}",
+            rep.diagnostics
+        );
+
+        // 14) fill_img with white image on white canvas must fail text_contrast
+        let white_png = tmp_dir.join(format!("picta_p1_white_{}.png", std::process::id()));
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([255, 255, 255, 255]))
+            .save(&white_png)
+            .unwrap();
+        let fill_white = format!(
+            "canvas 600x200 #ffffff\n  rect @top-left margin=8 w=20 h=20 bg=#2563eb decorative\n  text \"INVISIBLE FILL\" @center size=36 bold color=#000000 | fill_img(\"{}\", cover)\n",
+            white_png.display()
+        );
+        let rep = execute_dsl(&fill_white, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        let _ = std::fs::remove_file(&white_png);
+        assert!(
+            rep.diagnostics.iter().any(|d| d.rule == "text_contrast"),
+            "fill_img(white) on white canvas must fail text_contrast: {:?}",
+            rep.diagnostics
+        );
+
+        // 15) --scale 2 and --scale 0.5 must preserve logical WCAG large-text threshold (no Retina false negative/positive)
+        let small_low = "canvas 600x300 #ffffff\n  col @center pad=20 bg=#000000 | opacity(0.5)\n    text \"White on black\" size=20 color=#ffffff\n";
+        let rep2x = execute_dsl(small_low, Path::new("."), &mut fc, RunOptions { scale: 2.0, ..RunOptions::default() }).unwrap();
+        assert!(
+            rep2x.diagnostics.iter().any(|d| d.rule == "text_contrast"),
+            "--scale 2 must still fail 20px text at 4.00:1 < 4.5: {:?}",
+            rep2x.diagnostics
+        );
+        let large_ok = "canvas 600x200 #777777\n  text \"LARGE\" @center size=24 color=#ffffff\n";
+        let rep05x = execute_dsl(large_ok, Path::new("."), &mut fc, RunOptions { scale: 0.5, ..RunOptions::default() }).unwrap();
+        assert!(
+            !rep05x.diagnostics.iter().any(|d| d.rule == "text_contrast"),
+            "--scale 0.5 must still pass 24px large text at 4.48:1 >= 3.0: {:?}",
+            rep05x.diagnostics
+        );
+
+        // 16) Non-outline_only stroke= must not treat stroke ring as background
+        for dsl in [
+            "canvas 600x200 #000000\n  text \"STROKED\" @center size=40 color=#ffffff stroke=#ffffff:2\n",
+            "canvas 600x200 #000000\n  text \"STROKED\" @center size=20 color=#ffffff stroke=#888888:2\n",
+        ] {
+            let rep = execute_dsl(dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+            assert!(
+                !rep.diagnostics.iter().any(|d| d.rule == "text_contrast"),
+                "stroked white text on black must pass: {:?}",
+                rep.diagnostics
+            );
+        }
+
+        // 17) Masked / clipped / clip-prev text must only evaluate visible glyph pixels (no bogus 1.00:1)
+        for dsl in [
+            "canvas 600x300 #000000\n  text \"MASKED WHITE TEXT\" @center size=40 color=#ffffff | mask(circle)\n",
+            "canvas 600x300 #ffffff\n  col @center pad=0 w=140 h=50 bg=#000000 clip\n    text \"CLIPPED LONG WHITE TEXT\" size=24 color=#ffffff\n",
+            "canvas 600x300 #000000\n  rect @center w=200 h=50 bg=#ffffff decorative\n  text \"CLIPPED BY PREV MASK\" @center size=28 color=#000000 clip-prev\n",
+        ] {
+            let rep = execute_dsl(dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+            assert!(
+                !rep.diagnostics.iter().any(|d| d.rule == "text_contrast"),
+                "masked/clipped visible text must not false-warn text_contrast for:\n{dsl}\ngot: {:?}",
+                rep.diagnostics
+            );
+        }
+
+        // 18) alpha=0 text must warn text_contrast consistently with opacity(0), and rotate+scrim(auto) must pass
+        let alpha0 = "canvas 600x200 #000000\n  rect @top-left margin=8 w=20 h=20 bg=#2563eb decorative\n  text \"INVISIBLE\" @center size=28 color=#ffffff alpha=0\n";
+        let rep = execute_dsl(alpha0, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        assert!(
+            rep.diagnostics.iter().any(|d| d.rule == "text_contrast"),
+            "alpha=0 text must warn text_contrast: {:?}",
+            rep.diagnostics
+        );
+        let rot_scrim = "canvas 600x300 #ffffff\n  text \"SCRIM\" @center size=28 color=#ffffff rotate=30 | scrim(auto)\n";
+        let rep = execute_dsl(rot_scrim, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        assert!(
+            !rep.diagnostics.iter().any(|d| d.rule == "text_contrast"),
+            "rotated text with scrim(auto) must pass: {:?}",
+            rep.diagnostics
+        );
+
+        // 19) Low-opacity + blur() must never silently drop text probes (v5 regression check)
+        for dsl in [
+            "canvas 600x200 #000000\n  text \"LOWALPHA\" @center size=28 color=#ffffff | opacity(0.06) | blur(5)\n",
+            "canvas 600x200 #000000\n  col @center | opacity(0.06) | blur(5)\n    text \"LOWALPHA\" size=28 color=#ffffff\n",
+            "canvas 600x200 #000000\n  col @center w=300 h=80 clip\n    text \"LOWALPHA\" size=28 color=#ffffff | opacity(0.06) | blur(5)\n",
+            "canvas 600x200 #ffffff\n  text \"LOWALPHA\" @center size=28 color=#000000 | opacity(0.20) | blur(20)\n",
+        ] {
+            let rep = execute_dsl(dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+            assert!(
+                rep.diagnostics.iter().any(|d| d.rule == "text_contrast"),
+                "low-opacity blurred text must still fail text_contrast for:\n{dsl}\ngot: {:?}",
+                rep.diagnostics
+            );
         }
     }
 }

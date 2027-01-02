@@ -1,4 +1,4 @@
-# Picta v0.6 Darkroom & Clipping Mask Showcase (1200x675)
+# Picta Compositor & Clipping Mask Showcase (1200x675)
 # Photo-filled display typography (`fill_img`), `blend=difference`, and global non-destructive `adjust` layer.
 canvas 1200x675 #0d0f12
   # Subtle gallery paper split: dark charcoal left, warm alabaster right
@@ -15,7 +15,7 @@ canvas 1200x675 #0d0f12
     text "把光影直接灌进字形" size=34 serif light tracking=1 line-height=1.28 color=#18181b
     text "Clipping masks (`fill_img` / `clip-prev`), `blend=difference`, and a single global `adjust` layer tie typography and photography onto one archival print." size=14 weight=light line-height=1.7 color=#52525b
 
-  text "PICTA  v0.6  ·  STUDIO + TWEAK + WATCH" @bottom-left margin=36,56 size=11 weight=medium tracking=2.6 color=#a1a1aa
+  text "PICTA  ·  CLIPPING + COMPOSITOR + TWEAK" @bottom-left margin=36,56 size=11 weight=medium tracking=2.6 color=#a1a1aa
 
   # Global non-destructive adjustment layer unifying the entire composition (matte film levels + vibrance + micro-grain)
   adjust | levels(0.01, 1.0, 0.99, 0.025, 0.975) | vibrance(0.15) | grain(0.014)

@@ -302,7 +302,6 @@ version = "0.8.0"
 dependencies = [
  "cosmic-text",
  "image",
- "rayon",
  "serde",
  "serde_json",
  "taffy",

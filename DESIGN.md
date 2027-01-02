@@ -1,6 +1,6 @@
 # Picta — Design Spec (v0.8)
 
-A zero-dependency, pure-Rust 2D composition & layout engine built for AI agents.
+A pure-Rust, single-binary 2D composition & layout engine built for AI agents.
 
 Instead of wrapping ImageMagick or Chromium, Picta compiles a compact indent+pipe DSL directly into pixels via deterministic Flexbox + semantic-anchor layout, then runs a pixel-level Visual Oracle that returns a <200-token diagnostic JSON so agents can self-correct without guessing coordinates.
 
@@ -8,7 +8,7 @@ Instead of wrapping ImageMagick or Chromium, Picta compiles a compact indent+pip
 
 ## 1. Design Principles
 
-1. **Zero external runtime**: Single native binary (~4–8 MB), <30 ms cold start, deterministic across macOS/Linux/Windows. No ImageMagick, no headless browser.
+1. **Zero external runtime**: Single native binary (~3.0 MiB), <30 ms cold start, deterministic across macOS/Linux/Windows. No ImageMagick, no headless browser.
 2. **Token-minimal DSL**: Indented blocks for `col`/`row` Flexbox containers, inline `|` pipes for filters, `@anchor` for overlays. No manual pixel arithmetic.
 3. **Deterministic layout**: Delegates box math to `taffy` (Flexbox) + explicit canvas anchors. The renderer knows exact bounding boxes for every node.
 4. **Stateless fast loop**: Sub-100 ms full re-render beats stateful session/transaction machinery. Edit DSL → `render` → read diagnostics → fix.
@@ -32,7 +32,7 @@ canvas 1200x630 #0f172a
   img "badge.png" @bottom-right margin=24 w=96 | round(12)
 ```
 
-### Primitives (11)
+### Primitives (12)
 
 | Node | Positional Args | Key Properties |
 | :--- | :--- | :--- |
@@ -68,7 +68,7 @@ Combined with `margin=N` (or `margin=V,H`). Children without `@anchor` participa
 
 ### Pipe Filters (`| filter(...)`)
 
-Applied left-to-right to the node's rasterized bitmap (`img`, `rect`, `col`/`row`):
+Applied left-to-right to the node's rasterized bitmap (`img`, `rect`, `col`/`row`, `text`):
 - `blur(radius)` — Gaussian blur (px)
 - `dim(0..1)` — darken toward black by factor
 - `tint(#hex, 0..1)` — blend solid color tint
@@ -81,7 +81,7 @@ Applied left-to-right to the node's rasterized bitmap (`img`, `rect`, `col`/`row
 - `grain([strength])` — deterministic subtle film grain (default `0.035`)
 - `duotone(#dark, #light)` — maps luminance between two ink tones
 - `vignette([strength])` — smooth radial lens darkening (default `0.45`)
-- `contrast(factor)` / `saturate(factor)` / `warmth(-1..1)` / `vibrance(-1..1)` / `levels(black, gamma, white[, out_b, out_w])` / `sharpen([amount])` — photographic darkroom color grading & USM sharpening
+- `contrast(factor)` / `saturate(factor)` / `warmth(-1..1)` / `vibrance(-1..1)` / `levels(black, gamma, white[, out_b, out_w])` / `sharpen([amount])` — color grading & USM sharpening
 - `fill_img("photo.jpg"[, cover|contain|fill])` — fills any node's alpha silhouette (e.g. giant display text) with a photograph/texture clipping mask
 - `mask(circle|arch|pill)` — geometric alpha masking
 - `mask_img("mask.png"[, invert])` — modulates alpha using an external grayscale/alpha depth or cutout mask
@@ -93,14 +93,8 @@ Applied left-to-right to the node's rasterized bitmap (`img`, `rect`, `col`/`row
 - `gradient_map(#dark, #mid, #light)` — multi-stop luminance color grading
 - `glow([radius[, #hex]])` — silhouette-accurate additive outer glow (Screen blended behind text or cutouts)
 - `frame(mac|browser|phone[, #bg])` — restrained device/window bezel framing for screenshots
+- `exposure(ev)` — linear-light EV exposure adjustment
 - `scrim(auto|0..1)` — paints minimum contrasting rounded pill behind `text` when WCAG contrast falls short
-- **v0.7 Fused Linear-f32 Darkroom & Substitutes**:
-  - `exposure(ev)` / `highlights(-1..1)` / `shadows(-1..1)` / `whites(-1..1)` / `blacks(-1..1)` — linear-light EV + Fast Guided Filter halo-free tone recovery
-  - `wb(temp[, tint])` / `hsl(band, dh[, ds[, dl]])` / `split_tone(#sh, #hi[, bal[, str]])` / `curve([rgb|r|g|b,] x0:y0, ...)` — OkLab/OkLCh color grading & Fritsch-Carlson monotone cubic curve
-  - `clarity(-1..1)` / `dehaze(-1..1)` / `denoise(str[, luma])` / `lens(k1[, ca])` — DxO-class microcontrast, Dark Channel + Guided Filter dehaze, YCbCr chroma-first denoise, Brown-Conrady lens correction
-  - `lut("path.cube"[, str])` / `look(portra|chrome|cinestill|noir|clean[, str])` / `color_match("ref.jpg"[, str])` / `auto_tone([str])` — standard `.cube` 1D/3D tetrahedral LUTs, zero-asset film looks, OkLab Reinhard color transfer & deterministic auto-enhance
-  - `perspective(x0,y0, x1,y1, x2,y2, x3,y3)` / `auto_cutout([tol[, feather]])` — projective homography mockup warping & studio-backdrop Guided Filter cutout
-  - `mask_radial(cx,cy,rx,ry[,feather[,invert]])` / `mask_linear(x0,y0,x1,y1)` / `mask_luma(lo,hi[,feather])` / `mask_skin([feather])` — Lightroom-style parametric local masks (intersected via product on `adjust`, alpha mask on nodes)
 
 ---
 
@@ -130,20 +124,17 @@ DSL text ──▶ parser (AST) ──▶ layout (taffy + cosmic-text measuremen
 | Serialization | `serde` + `serde_json` | Diagnostic JSON + MCP stdio JSON-RPC |
 
 Single crate, flat `src/` layout:
-- `src/darkroom.rs` — fused Linear-f32 & OkLab color kernel, Fast Guided Filter, `.cube` 3D LUTs, built-in film looks, `perspective` homography, parametric local masks, `analyze_tone`, and 64-bin Studio histogram
 - `src/dsl.rs` — AST + indent/pipe parser
 - `src/icon.rs` — 30 built-in 24×24 vector icons + compact SVG path parser
 - `src/font.rs` — `cosmic-text` font system init + embedded fallback + text measurement
 - `src/layout.rs` — AST → `taffy` tree + `@anchor`/`@auto*` overlay solver → resolved `Rect`s
 - `src/probe.rs` — palette extraction, `palette()` resolver, saliency crop, energy map, `--scaffold`
 - `src/qr.rs` — pure-Rust ISO/IEC 18004 QR Code encoder (Byte mode, EC Level M, V1..V10)
-- `src/studio.rs` + `src/studio.html` — zero-dep `std::net::TcpListener` local HTTP server + embedded interactive browser studio (8-handle drag-resize, Undo/Redo, Darkroom tab + Before/After split, and Multi-Track Timeline dock with draft MP4 `<video>` preview)
-- `src/timeline.rs` — declarative multi-scene `timeline` parser, easing/spring evaluator, cached `ffmpeg` video clip decoder, multi-core `std::thread::scope` exporter + `ffmpeg` audio mixer, and `--storyboard` QA
-- `src/workflow.rs` — template variables, multi-page splitting, batch CSV/JSONL, contact sheets, `explore`, `--autofix`, surgical `tweak`
-- `src/render.rs` — `tiny-skia` painter + darkroom/mask/frame pipe filters + QR/seal/infographic primitives + debug overlay
+- `src/workflow.rs` — template variables, multi-page splitting, batch CSV/JSONL, contact sheets, `--autofix`, surgical `tweak`
+- `src/render.rs` — `tiny-skia` painter + compositor/mask/frame pipe filters + QR/seal/infographic primitives + debug overlay
 - `src/oracle.rs` — 12 deterministic Visual & Aesthetic checks + quantitative fix report
-- `src/mcp.rs` — synchronous stdio JSON-RPC 2.0 MCP server (`render`, `inspect`, `probe`, `explore`, `tweak`) with optional `--root` directory sandbox
-- `src/main.rs` — CLI entrypoint (`render`, `inspect`, `probe`, `tweak`, `watch`, `studio`, `batch`, `explore`, `mcp`)
+- `src/mcp.rs` — synchronous stdio JSON-RPC 2.0 MCP server (`render`, `inspect`, `probe`, `tweak`) with optional `--root` directory sandbox
+- `src/main.rs` — CLI entrypoint (`render`, `inspect`, `probe`, `tweak`, `batch`, `mcp`)
 
 ---
 
@@ -190,23 +181,19 @@ Returns compact JSON (`status`: `"ok" | "warning" | "error"`):
 
 ### CLI
 ```bash
-picta render spec.picta -o out.png [--open] [--debug dbg.png] [--presets og,xhs,square] [--var k=v] [--scale 2] [--quality 85] [--autofix] [--contact-sheet sheet.png] [--strict]
+picta render spec.picta -o out.png [--debug dbg.png] [--presets og,xhs,square] [--var k=v] [--scale 2] [--quality 85] [--autofix] [--contact-sheet sheet.png] [--strict]
 picta inspect spec.picta [--preset og] [--var k=v] [--scale 2] [--autofix] [--strict]
 picta probe photo.jpg [--scaffold[=auto|vertical|cinema]]
 picta tweak spec.picta --set text#4.size=96 --nudge text#4=0,16 [-i] [-o out.png] [--strict]
-picta watch spec.picta -o out.png [--preset og] [--scale 1] [--strict]
-picta studio spec.picta|out.png [--port 7331] [--output out.png] [--idle-minutes 30] [--no-open]
 picta batch template.picta --data rows.jsonl --out-dir out/ [--pattern "{_index}.jpg"] [--scale 2] [--quality 85] [--autofix] [--contact-sheet sheet.png]
-picta explore photo.jpg --title "Headline" [--subtitle "..."] -o sheet.png [--preset poster]
 picta mcp [--root <dir>]
 ```
 Passing `-` reads DSL from stdin.
 
-### MCP Tools (5 tools, minimal schema)
+### MCP Tools (4 tools, minimal schema)
 - `render`: `{ dsl, output, debug_output?, base_dir?, preset?, vars?, scale?, quality?, autofix?, strict? }` → renders PNG/JPG/WebP, returns diagnostic JSON.
 - `inspect`: `{ dsl, base_dir?, preset?, vars?, scale?, autofix?, strict? }` → validates DSL, computes layout & runs oracle in-memory.
 - `probe`: `{ path, base_dir?, scaffold? }` → analyzes an existing image deterministically without vision tokens.
-- `explore`: `{ path, title, subtitle?, output, base_dir?, preset?, quality? }` → renders 4 distinct poster directions into a numbered 2×2 contact sheet and returns all 4 editable DSLs.
 - `tweak`: `{ dsl, sets?, nudges?, output?, base_dir?, preset?, strict? }` → surgically updates properties or nudges positions by node ID without regenerating the full DSL.
 
 ---

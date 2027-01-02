@@ -1,7 +1,7 @@
 # Picta v0.7 Design — Pro Darkroom, Lightweight Photo Substitutes & Studio Darkroom UI
 
 **Date:** 2027-01-01  
-**Status:** Draft (pending review & approval)  
+**Status:** Superseded (archived — v0.9 trimmed heavy darkroom and browser Studio to focus on the deterministic AI typography & Oracle core)  
 **Scope Size:** Project (single-crate multi-module upgrade, zero new dependencies)
 
 ---

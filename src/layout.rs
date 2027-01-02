@@ -85,7 +85,7 @@ pub fn solve(doc: &Document, font_ctx: &mut FontCtx, base_dir: &Path) -> Result<
     let mut auto_anchored = Vec::new();
 
     for (idx, child) in doc.children.iter().enumerate() {
-        let is_bg_img = matches!(child.kind, NodeKind::Img { .. } | NodeKind::Video { .. })
+        let is_bg_img = matches!(child.kind, NodeKind::Img { .. })
             && child.common.anchor.is_none()
             && child.common.w.is_none()
             && child.common.h.is_none();
@@ -213,27 +213,13 @@ fn preload_img_dims(
     out: &mut HashMap<String, (u32, u32)>,
 ) -> Result<(), String> {
     for n in nodes {
-        match &n.kind {
-            NodeKind::Img { src, .. } => {
-                if !out.contains_key(src) {
-                    let p = resolve_path(base_dir, src);
-                    let dims = image::image_dimensions(&p)
-                        .map_err(|e| format!("line {}: cannot read image '{}': {e}", n.line, p.display()))?;
-                    out.insert(src.clone(), dims);
-                }
+        if let NodeKind::Img { src, .. } = &n.kind {
+            if !out.contains_key(src) {
+                let p = resolve_path(base_dir, src);
+                let dims = image::image_dimensions(&p)
+                    .map_err(|e| format!("line {}: cannot read image '{}': {e}", n.line, p.display()))?;
+                out.insert(src.clone(), dims);
             }
-            NodeKind::Video { src, frame_rgba, .. } => {
-                if !out.contains_key(src) {
-                    let dims = if let Some(f) = frame_rgba {
-                        (f.width(), f.height())
-                    } else {
-                        let p = resolve_path(base_dir, src);
-                        crate::timeline::probe_video_dims(&p).unwrap_or((1280, 720))
-                    };
-                    out.insert(src.clone(), dims);
-                }
-            }
-            _ => {}
         }
         preload_img_dims(&n.children, base_dir, out)?;
     }
@@ -400,8 +386,8 @@ fn pick_best_auto_anchor(
             0.0
         };
         let score = (oob, has_overlap, overlap, busy);
-        if score.0 < best_score.0
-            || (score.0 == best_score.0 && score.1 < best_score.1)
+        if (!score.0 && best_score.0)
+            || (score.0 == best_score.0 && !score.1 && best_score.1)
             || (score.0 == best_score.0 && score.1 == best_score.1 && score.2 < best_score.2 - 1e-3)
             || (score.0 == best_score.0
                 && score.1 == best_score.1
@@ -559,7 +545,7 @@ fn resolve_single_node(
     _group_counter: &mut usize,
 ) -> Result<ResolvedNode, String> {
     let natural_img_size = match &node.kind {
-        NodeKind::Img { src, .. } | NodeKind::Video { src, .. } => img_dims.get(src).copied(),
+        NodeKind::Img { src, .. } => img_dims.get(src).copied(),
         _ => None,
     };
     Ok(ResolvedNode {
@@ -676,7 +662,7 @@ fn build_taffy_node<'a>(
             )
             .map_err(|e| format!("taffy error on '{}': {e:?}", node.id))?
         }
-        NodeKind::Img { src, .. } | NodeKind::Video { src, .. } => {
+        NodeKind::Img { src, .. } => {
             let (nw, nh) = img_dims.get(src).copied().unwrap_or((100, 100));
             tree.new_leaf_with_context(
                 style,
@@ -799,7 +785,7 @@ fn extract_resolved(
     };
 
     let natural_img_size = match &node.kind {
-        NodeKind::Img { src, .. } | NodeKind::Video { src, .. } => img_dims.get(src).copied(),
+        NodeKind::Img { src, .. } => img_dims.get(src).copied(),
         _ => None,
     };
 
@@ -1008,7 +994,6 @@ fn kind_name(k: &NodeKind) -> &'static str {
         NodeKind::Row(_) => "row",
         NodeKind::Rect(_) => "rect",
         NodeKind::Img { .. } => "img",
-        NodeKind::Video { .. } => "video",
         NodeKind::Text { .. } => "text",
         NodeKind::Icon { .. } => "icon",
         NodeKind::Sparkline { .. } => "sparkline",

@@ -701,8 +701,9 @@ impl FontCtx {
             .map(|mh| ((mh + style.tracking.max(0.0)) / char_step).floor().max(1.0) as usize)
             .unwrap_or(usize::MAX);
 
+        type VerticalGlyphCell = (char, bool, Option<Color>, bool);
         let spans = parse_inline_spans(content);
-        let mut columns: Vec<Vec<(char, bool, Option<Color>, bool)>> = vec![Vec::new()];
+        let mut columns: Vec<Vec<VerticalGlyphCell>> = vec![Vec::new()];
 
         for sp in spans {
             let acc = if sp.accent { style.accent } else { None };

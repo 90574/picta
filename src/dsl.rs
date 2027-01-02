@@ -1,7 +1,4 @@
 use std::collections::HashMap;
-use std::sync::Arc;
-
-use image::RgbaImage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Color {
@@ -451,36 +448,6 @@ impl SealStyle {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CurveChannel {
-    Rgb,
-    R,
-    G,
-    B,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LookKind {
-    Portra,
-    Chrome,
-    CineStill,
-    Noir,
-    Clean,
-}
-
-impl LookKind {
-    pub fn parse(s: &str) -> Result<Self, String> {
-        match s.to_ascii_lowercase().as_str() {
-            "portra" => Ok(Self::Portra),
-            "chrome" | "classic-chrome" | "classic_chrome" => Ok(Self::Chrome),
-            "cinestill" | "cinema" | "teal-orange" => Ok(Self::CineStill),
-            "noir" | "bw" | "mono" => Ok(Self::Noir),
-            "clean" | "editorial" => Ok(Self::Clean),
-            _ => Err(format!("unknown look '{s}' (expected portra|chrome|cinestill|noir|clean)")),
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub enum Filter {
     Blur(f32),
@@ -558,124 +525,13 @@ pub enum Filter {
         out_white: f32,
     },
     Sharpen(f32),
-    // v0.7 Pro Darkroom & Lightweight Photographic Substitutes
     Exposure(f32),
-    Highlights(f32),
-    Shadows(f32),
-    Whites(f32),
-    Blacks(f32),
-    WhiteBalance {
-        temp: f32,
-        tint: f32,
-    },
-    Curve {
-        channel: CurveChannel,
-        points: Vec<(f32, f32)>,
-    },
-    Hsl {
-        center_deg: f32,
-        dh: f32,
-        ds: f32,
-        dl: f32,
-    },
-    SplitTone {
-        shadow: Color,
-        highlight: Color,
-        balance: f32,
-        strength: f32,
-    },
-    Clarity(f32),
-    Dehaze(f32),
-    Denoise {
-        strength: f32,
-        luma: f32,
-    },
-    Lut {
-        path: String,
-        strength: f32,
-    },
-    Look {
-        kind: LookKind,
-        strength: f32,
-    },
-    ColorMatch {
-        path: String,
-        strength: f32,
-    },
-    AutoTone(f32),
-    Lens {
-        k1: f32,
-        ca: f32,
-    },
-    Perspective {
-        pts: [(f32, f32); 4],
-        normalized: bool,
-    },
-    AutoCutout {
-        tolerance: f32,
-        feather: f32,
-    },
-    MaskRadial {
-        cx: f32,
-        cy: f32,
-        rx: f32,
-        ry: f32,
-        feather: f32,
-        invert: bool,
-    },
-    MaskLinear {
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
-    },
-    MaskLuma {
-        low: f32,
-        high: f32,
-        feather: f32,
-    },
-    MaskSkin {
-        feather: f32,
-    },
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct Border {
     pub color: Color,
     pub width: f32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RevealDir {
-    Left,
-    Right,
-    Top,
-    Bottom,
-    Center,
-}
-
-impl RevealDir {
-    pub fn parse(s: &str) -> Result<Self, String> {
-        match s {
-            "left" => Ok(Self::Left),
-            "right" => Ok(Self::Right),
-            "top" | "down" => Ok(Self::Top),
-            "bottom" | "up" => Ok(Self::Bottom),
-            "center" => Ok(Self::Center),
-            _ => Err(format!("unknown reveal dir '{s}' (expected left|right|top|bottom|center)")),
-        }
-    }
-}
-
-pub fn parse_time_sec(s: &str, line_no: usize) -> Result<f32, String> {
-    let t = s.trim();
-    if let Some(ms) = t.strip_suffix("ms") {
-        Ok(parse_f32(ms, "time (ms)", line_no)? / 1000.0)
-    } else if let Some(sec) = t.strip_suffix('s') {
-        parse_f32(sec, "time (s)", line_no)
-    } else {
-        parse_f32(t, "time", line_no)
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -695,7 +551,6 @@ pub struct CommonProps {
     pub ty: f32,
     pub scale: f32,
     pub alpha: f32,
-    pub reveal: Option<(RevealDir, f32)>,
     pub decorative: bool,
     pub clip_prev: bool,
     pub filters: Vec<Filter>,
@@ -719,7 +574,6 @@ impl Default for CommonProps {
             ty: 0.0,
             scale: 1.0,
             alpha: 1.0,
-            reveal: None,
             decorative: false,
             clip_prev: false,
             filters: Vec::new(),
@@ -763,17 +617,6 @@ pub enum NodeKind {
         src: String,
         fit: Fit,
         focus: Focus,
-    },
-    Video {
-        src: String,
-        fit: Fit,
-        focus: Focus,
-        trim_start: f32,
-        trim_end: Option<f32>,
-        speed: f32,
-        loop_clip: bool,
-        vol: f32,
-        frame_rgba: Option<Arc<RgbaImage>>,
     },
     Text {
         content: String,
@@ -849,6 +692,7 @@ pub struct Node {
 pub struct Document {
     pub width: u32,
     pub height: u32,
+    pub scale: f32,
     pub background: Background,
     pub children: Vec<Node>,
 }
@@ -860,6 +704,7 @@ impl Document {
         if (s - 1.0).abs() < 1e-4 || s <= 0.0 {
             return;
         }
+        self.scale *= s;
         self.width = ((self.width as f32 * s).round() as u32).clamp(1, 8192);
         self.height = ((self.height as f32 * s).round() as u32).clamp(1, 8192);
         for c in &mut self.children {
@@ -917,19 +762,12 @@ fn scale_node(n: &mut Node, s: f32) {
             }
             Filter::Halftone { cell, .. } => *cell *= s,
             Filter::RimLight { width, .. } => *width *= s,
-            Filter::Lens { ca, .. } => *ca *= s,
-            Filter::Perspective { pts, normalized } if !*normalized => {
-                for p in pts.iter_mut() {
-                    p.0 *= s;
-                    p.1 *= s;
-                }
-            }
             _ => {}
         }
     }
     match &mut n.kind {
         NodeKind::Col(bp) | NodeKind::Row(bp) | NodeKind::Rect(bp) => scale_box(bp, s),
-        NodeKind::Img { .. } | NodeKind::Video { .. } => {}
+        NodeKind::Img { .. } => {}
         NodeKind::Text { size, min_size, tracking, stroke, .. } => {
             *size *= s;
             *min_size *= s;
@@ -999,7 +837,7 @@ pub fn parse(input: &str) -> Result<Document, String> {
         ));
     }
 
-    Ok(Document { width, height, background, children })
+    Ok(Document { width, height, scale: 1.0, background, children })
 }
 
 pub fn parse_size_or_preset(tok: &str) -> Result<(u32, u32), String> {
@@ -1150,65 +988,6 @@ fn parse_node_line(
                 }
             }
             NodeKind::Img { src, fit, focus }
-        }
-        "video" => {
-            let src = tokens
-                .get(1)
-                .ok_or_else(|| format!("line {line_no}: video requires a quoted path"))?
-                .clone();
-            let mut fit = Fit::Cover;
-            let mut focus = Focus::Center;
-            let mut trim_start = 0.0f32;
-            let mut trim_end = None;
-            let mut speed = 1.0f32;
-            let mut loop_clip = false;
-            let mut vol = 0.0f32;
-            for tok in &tokens[2..] {
-                if let Some(v) = tok.strip_prefix("fit=") {
-                    fit = match v {
-                        "cover" => Fit::Cover,
-                        "contain" => Fit::Contain,
-                        "fill" => Fit::Fill,
-                        _ => return Err(format!("line {line_no}: unknown fit '{v}'")),
-                    };
-                } else if let Some(v) = tok.strip_prefix("focus=") {
-                    focus = Focus::parse(v).map_err(|e| format!("line {line_no}: {e}"))?;
-                } else if let Some(v) = tok.strip_prefix("trim=") {
-                    if let Some((a, b)) = v.split_once("..") {
-                        if !a.trim().is_empty() {
-                            trim_start = parse_time_sec(a, line_no)?.max(0.0);
-                        }
-                        if !b.trim().is_empty() {
-                            trim_end = Some(parse_time_sec(b, line_no)?.max(trim_start));
-                        }
-                    } else {
-                        trim_start = parse_time_sec(v, line_no)?.max(0.0);
-                    }
-                } else if let Some(v) = tok.strip_prefix("speed=") {
-                    speed = parse_f32(v, "video speed", line_no)?.clamp(0.25, 4.0);
-                } else if tok == "loop" {
-                    loop_clip = true;
-                } else if tok == "sound" {
-                    vol = 1.0;
-                } else if tok == "mute" {
-                    vol = 0.0;
-                } else if let Some(v) = tok.strip_prefix("vol=") {
-                    vol = parse_f32(v, "video vol", line_no)?.clamp(0.0, 2.0);
-                } else {
-                    parse_common(tok, line_no, &mut common, &mut custom_id)?;
-                }
-            }
-            NodeKind::Video {
-                src,
-                fit,
-                focus,
-                trim_start,
-                trim_end,
-                speed,
-                loop_clip,
-                vol,
-                frame_rgba: None,
-            }
         }
         "text" => {
             let content = tokens
@@ -1529,7 +1308,6 @@ fn parse_node_line(
         "row" => "row",
         "rect" => "rect",
         "img" => "img",
-        "video" => "video",
         "text" => "text",
         "icon" => "icon",
         "sparkline" => "sparkline",
@@ -1537,7 +1315,7 @@ fn parse_node_line(
         "qr" => "qr",
         "seal" => "seal",
         "adjust" => "adjust",
-        _ => unreachable!(),
+        other => return Err(format!("line {line_no}: unknown node type '{other}'")),
     };
     let count = counters.entry(tag_static).or_insert(0);
     *count += 1;
@@ -1624,13 +1402,6 @@ fn parse_common(
         common.scale = parse_f32(v, "scale", line_no)?.clamp(0.01, 10.0);
     } else if let Some(v) = tok.strip_prefix("alpha=") {
         common.alpha = parse_f32(v, "alpha", line_no)?.clamp(0.0, 1.0);
-    } else if let Some(v) = tok.strip_prefix("reveal=") {
-        let (ds, ps) = v
-            .split_once(':')
-            .ok_or_else(|| format!("line {line_no}: reveal expects dir:0..1 (e.g. reveal=left:0.6)"))?;
-        let dir = RevealDir::parse(ds).map_err(|e| format!("line {line_no}: {e}"))?;
-        let prog = parse_f32(ps, "reveal progress", line_no)?.clamp(0.0, 1.0);
-        common.reveal = Some((dir, prog));
     } else if tok == "decorative" {
         common.decorative = true;
     } else if tok == "clip-prev" || tok == "clip_prev" {
@@ -1994,279 +1765,6 @@ fn parse_filter(seg: &str, line_no: usize) -> Result<Filter, String> {
                 line_no,
             )?;
             Ok(Filter::Exposure(ev.clamp(-4.0, 4.0)))
-        }
-        "highlights" => {
-            let v = parse_f32(
-                args.first().ok_or_else(|| format!("line {line_no}: highlights(-1..1) requires 1 arg"))?,
-                "highlights",
-                line_no,
-            )?;
-            Ok(Filter::Highlights(v.clamp(-1.0, 1.0)))
-        }
-        "shadows" => {
-            let v = parse_f32(
-                args.first().ok_or_else(|| format!("line {line_no}: shadows(-1..1) requires 1 arg"))?,
-                "shadows",
-                line_no,
-            )?;
-            Ok(Filter::Shadows(v.clamp(-1.0, 1.0)))
-        }
-        "whites" => {
-            let v = parse_f32(
-                args.first().ok_or_else(|| format!("line {line_no}: whites(-1..1) requires 1 arg"))?,
-                "whites",
-                line_no,
-            )?;
-            Ok(Filter::Whites(v.clamp(-1.0, 1.0)))
-        }
-        "blacks" => {
-            let v = parse_f32(
-                args.first().ok_or_else(|| format!("line {line_no}: blacks(-1..1) requires 1 arg"))?,
-                "blacks",
-                line_no,
-            )?;
-            Ok(Filter::Blacks(v.clamp(-1.0, 1.0)))
-        }
-        "wb" => {
-            let temp = match args.first().copied() {
-                Some(s) => parse_f32(s, "wb temp", line_no)?.clamp(-1.0, 1.0),
-                None => return Err(format!("line {line_no}: wb(temp[, tint]) requires >=1 arg")),
-            };
-            let tint = match args.get(1).copied() {
-                Some(s) => parse_f32(s, "wb tint", line_no)?.clamp(-1.0, 1.0),
-                None => 0.0,
-            };
-            Ok(Filter::WhiteBalance { temp, tint })
-        }
-        "curve" => {
-            let mut idx = 0usize;
-            let channel = match args.first().copied() {
-                Some("rgb") => { idx = 1; CurveChannel::Rgb }
-                Some("r") => { idx = 1; CurveChannel::R }
-                Some("g") => { idx = 1; CurveChannel::G }
-                Some("b") => { idx = 1; CurveChannel::B }
-                _ => CurveChannel::Rgb,
-            };
-            let mut points = Vec::new();
-            for &tok in &args[idx..] {
-                let (xs, ys) = tok
-                    .split_once(':')
-                    .ok_or_else(|| format!("line {line_no}: curve point '{tok}' must be x:y (0..1)"))?;
-                let x = parse_f32(xs.trim(), "curve x", line_no)?.clamp(0.0, 1.0);
-                let y = parse_f32(ys.trim(), "curve y", line_no)?.clamp(0.0, 1.0);
-                points.push((x, y));
-            }
-            if points.len() < 2 {
-                return Err(format!("line {line_no}: curve(...) requires >=2 x:y points"));
-            }
-            Ok(Filter::Curve { channel, points })
-        }
-        "hsl" => {
-            if args.len() < 2 {
-                return Err(format!("line {line_no}: hsl(band, dh[, ds[, dl]]) requires >=2 args"));
-            }
-            let center_deg = match args[0].to_ascii_lowercase().as_str() {
-                "red" | "reds" => 25.0,
-                "orange" | "oranges" | "skin" => 55.0,
-                "yellow" | "yellows" => 95.0,
-                "green" | "greens" => 142.0,
-                "aqua" | "cyan" | "teal" => 195.0,
-                "blue" | "blues" => 255.0,
-                "purple" | "violet" => 305.0,
-                "magenta" | "pink" => 345.0,
-                other => parse_f32(other, "hsl hue band", line_no)?.rem_euclid(360.0),
-            };
-            let dh = parse_f32(args[1], "hsl hue shift", line_no)?.clamp(-180.0, 180.0);
-            let ds = match args.get(2).copied() {
-                Some(s) => parse_f32(s, "hsl sat", line_no)?.clamp(-1.0, 1.5),
-                None => 0.0,
-            };
-            let dl = match args.get(3).copied() {
-                Some(s) => parse_f32(s, "hsl luma", line_no)?.clamp(-1.0, 1.0),
-                None => 0.0,
-            };
-            Ok(Filter::Hsl { center_deg, dh, ds, dl })
-        }
-        "split_tone" => {
-            if args.len() < 2 {
-                return Err(format!(
-                    "line {line_no}: split_tone(#shadow, #highlight[, balance[, strength]]) requires >=2 args"
-                ));
-            }
-            let shadow = Color::parse(args[0]).map_err(|e| format!("line {line_no}: {e}"))?;
-            let highlight = Color::parse(args[1]).map_err(|e| format!("line {line_no}: {e}"))?;
-            let balance = match args.get(2).copied() {
-                Some(s) => parse_f32(s, "split_tone balance", line_no)?.clamp(-1.0, 1.0),
-                None => 0.0,
-            };
-            let strength = match args.get(3).copied() {
-                Some(s) => parse_f32(s, "split_tone strength", line_no)?.clamp(0.0, 1.0),
-                None => 0.35,
-            };
-            Ok(Filter::SplitTone { shadow, highlight, balance, strength })
-        }
-        "clarity" => {
-            let v = match args.first().copied() {
-                Some(s) => parse_f32(s, "clarity", line_no)?.clamp(-1.0, 1.0),
-                None => 0.25,
-            };
-            Ok(Filter::Clarity(v))
-        }
-        "dehaze" => {
-            let v = match args.first().copied() {
-                Some(s) => parse_f32(s, "dehaze", line_no)?.clamp(-1.0, 1.0),
-                None => 0.3,
-            };
-            Ok(Filter::Dehaze(v))
-        }
-        "denoise" => {
-            let strength = match args.first().copied() {
-                Some(s) => parse_f32(s, "denoise strength", line_no)?.clamp(0.0, 1.0),
-                None => 0.45,
-            };
-            let luma = match args.get(1).copied() {
-                Some(s) => parse_f32(s, "denoise luma", line_no)?.clamp(0.0, 1.0),
-                None => strength * 0.35,
-            };
-            Ok(Filter::Denoise { strength, luma })
-        }
-        "lut" => {
-            let raw_p = args
-                .first()
-                .ok_or_else(|| format!("line {line_no}: lut(\"file.cube\"[, strength]) requires path"))?;
-            let path = raw_p.trim_matches('"').to_string();
-            let strength = match args.get(1).copied() {
-                Some(s) => parse_f32(s, "lut strength", line_no)?.clamp(0.0, 1.0),
-                None => 1.0,
-            };
-            Ok(Filter::Lut { path, strength })
-        }
-        "look" => {
-            let name = args
-                .first()
-                .ok_or_else(|| format!("line {line_no}: look(portra|chrome|cinestill|noir|clean[, strength]) requires name"))?;
-            let kind = LookKind::parse(name.trim_matches('"')).map_err(|e| format!("line {line_no}: {e}"))?;
-            let strength = match args.get(1).copied() {
-                Some(s) => parse_f32(s, "look strength", line_no)?.clamp(0.0, 1.0),
-                None => 0.85,
-            };
-            Ok(Filter::Look { kind, strength })
-        }
-        "color_match" => {
-            let raw_p = args
-                .first()
-                .ok_or_else(|| format!("line {line_no}: color_match(\"ref.jpg\"[, strength]) requires path"))?;
-            let path = raw_p.trim_matches('"').to_string();
-            let strength = match args.get(1).copied() {
-                Some(s) => parse_f32(s, "color_match strength", line_no)?.clamp(0.0, 1.0),
-                None => 0.75,
-            };
-            Ok(Filter::ColorMatch { path, strength })
-        }
-        "auto_tone" => {
-            let s = match args.first().copied() {
-                Some(v) => parse_f32(v, "auto_tone strength", line_no)?.clamp(0.0, 1.0),
-                None => 0.75,
-            };
-            Ok(Filter::AutoTone(s))
-        }
-        "lens" => {
-            let k1 = match args.first().copied() {
-                Some(s) => parse_f32(s, "lens k1", line_no)?.clamp(-0.5, 0.5),
-                None => -0.06,
-            };
-            let ca = match args.get(1).copied() {
-                Some(s) => parse_f32(s, "lens ca", line_no)?.clamp(-4.0, 4.0),
-                None => 0.0,
-            };
-            Ok(Filter::Lens { k1, ca })
-        }
-        "perspective" => {
-            if args.len() != 8 {
-                return Err(format!(
-                    "line {line_no}: perspective(x0,y0, x1,y1, x2,y2, x3,y3) requires 8 numbers"
-                ));
-            }
-            let mut vals = [0.0f32; 8];
-            for (i, &s) in args.iter().enumerate() {
-                vals[i] = parse_f32(s, "perspective coord", line_no)?;
-            }
-            let normalized = vals.iter().all(|&v| v >= -0.25 && v <= 1.25)
-                && vals.iter().any(|&v| v.abs() > 0.0 && v.abs() <= 1.0)
-                && vals.iter().all(|&v| v.abs() <= 1.25);
-            let pts = [(vals[0], vals[1]), (vals[2], vals[3]), (vals[4], vals[5]), (vals[6], vals[7])];
-            Ok(Filter::Perspective { pts, normalized })
-        }
-        "auto_cutout" => {
-            let tolerance = match args.first().copied() {
-                Some(s) => parse_f32(s, "auto_cutout tolerance", line_no)?.clamp(0.03, 0.65),
-                None => 0.22,
-            };
-            let feather = match args.get(1).copied() {
-                Some(s) => parse_f32(s, "auto_cutout feather", line_no)?.clamp(0.0, 1.0),
-                None => 0.25,
-            };
-            Ok(Filter::AutoCutout { tolerance, feather })
-        }
-        "mask_radial" => {
-            let cx = match args.first().copied() {
-                Some(s) => parse_f32(s, "mask_radial cx", line_no)?,
-                None => 0.5,
-            };
-            let cy = match args.get(1).copied() {
-                Some(s) => parse_f32(s, "mask_radial cy", line_no)?,
-                None => 0.5,
-            };
-            let rx = match args.get(2).copied() {
-                Some(s) => parse_f32(s, "mask_radial rx", line_no)?.clamp(0.01, 2.0),
-                None => 0.45,
-            };
-            let ry = match args.get(3).copied() {
-                Some(s) => parse_f32(s, "mask_radial ry", line_no)?.clamp(0.01, 2.0),
-                None => rx,
-            };
-            let mut feather = 0.35f32;
-            let mut invert = false;
-            for &extra in args.iter().skip(4) {
-                if extra == "invert" {
-                    invert = true;
-                } else {
-                    feather = parse_f32(extra, "mask_radial feather", line_no)?.clamp(0.01, 1.0);
-                }
-            }
-            Ok(Filter::MaskRadial { cx, cy, rx, ry, feather, invert })
-        }
-        "mask_linear" => {
-            if args.len() != 4 {
-                return Err(format!("line {line_no}: mask_linear(x0, y0, x1, y1) requires 4 args"));
-            }
-            let x0 = parse_f32(args[0], "mask_linear x0", line_no)?;
-            let y0 = parse_f32(args[1], "mask_linear y0", line_no)?;
-            let x1 = parse_f32(args[2], "mask_linear x1", line_no)?;
-            let y1 = parse_f32(args[3], "mask_linear y1", line_no)?;
-            Ok(Filter::MaskLinear { x0, y0, x1, y1 })
-        }
-        "mask_luma" => {
-            let low = match args.first().copied() {
-                Some(s) => parse_f32(s, "mask_luma low", line_no)?.clamp(0.0, 1.0),
-                None => 0.0,
-            };
-            let high = match args.get(1).copied() {
-                Some(s) => parse_f32(s, "mask_luma high", line_no)?.clamp(low, 1.0),
-                None => 1.0,
-            };
-            let feather = match args.get(2).copied() {
-                Some(s) => parse_f32(s, "mask_luma feather", line_no)?.clamp(0.01, 0.5),
-                None => 0.12,
-            };
-            Ok(Filter::MaskLuma { low, high, feather })
-        }
-        "mask_skin" => {
-            let feather = match args.first().copied() {
-                Some(s) => parse_f32(s, "mask_skin feather", line_no)?.clamp(0.05, 1.0),
-                None => 0.45,
-            };
-            Ok(Filter::MaskSkin { feather })
         }
         other => Err(format!("line {line_no}: unknown filter '{other}'")),
     }

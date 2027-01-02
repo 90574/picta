@@ -5,6 +5,6 @@
 *.mp4
 *.webm
 *.gif
-!examples/*.png
+!examples/*.jpg
 !examples/assets/*.jpg
 .DS_Store

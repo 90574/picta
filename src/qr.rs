@@ -270,7 +270,7 @@ fn reserve_format(is_func: &mut [bool], size: usize) {
 
 fn place_format_info(modules: &mut [bool], size: usize, mask: u8) {
     // Error correction level M format bits = 00.
-    let data = (0b00u32 << 3) | (mask as u32 & 0b111);
+    let data = mask as u32 & 0b111;
     let mut rem = data;
     for _ in 0..10 {
         rem = (rem << 1) ^ (((rem >> 9) & 1) * 0x537);

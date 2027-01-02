@@ -7,7 +7,6 @@ use tiny_skia::{Color as SkColor, FillRule, Paint, PathBuilder, Pixmap, PixmapPa
 use crate::dsl::{Align, Color, Document, Filter, Node, NodeKind};
 use crate::font::FontCtx;
 use crate::oracle::Report;
-use crate::probe;
 use crate::render;
 
 /// Extract top-level `let key = value` declarations, split multi-page documents on `---`
@@ -314,7 +313,7 @@ pub fn compose_contact_sheet(
         5..=9 => 3,
         _ => 4,
     };
-    let rows = (items.len() + cols - 1) / cols;
+    let rows = items.len().div_ceil(cols);
     let max_tile_w = 560u32;
     let max_tile_h = 440u32;
     let gap = 28u32;
@@ -470,119 +469,6 @@ fn draw_simple_label(
     }
 }
 
-/// Generate 4 distinct typographic directions for `picta explore` from a single photo + title.
-pub fn build_explore_variants(
-    img_path: &Path,
-    title: &str,
-    subtitle: &str,
-    size_override: Option<(u32, u32)>,
-) -> Result<Vec<(String, String)>, String> {
-    let rep = probe::probe_image(img_path)?;
-    let (cw, ch) = size_override.unwrap_or_else(|| {
-        let max_side = rep.size[0].max(rep.size[1]).max(1) as f32;
-        let sc = if max_side > 1200.0 { 1200.0 / max_side } else { 1.0 };
-        (
-            ((rep.size[0] as f32 * sc).round() as u32).clamp(600, 1200),
-            ((rep.size[1] as f32 * sc).round() as u32).clamp(480, 1200),
-        )
-    });
-    let safe_img = img_path.display().to_string().replace('"', "\\\"");
-    let safe_title = title.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
-    let safe_sub = subtitle.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
-    let pad_x = (cw as f32 * 0.06).round().clamp(32.0, 68.0) as u32;
-    let pad_y = (ch as f32 * 0.06).round().clamp(28.0, 60.0) as u32;
-    let head_sz = (cw.min(ch) as f32 * 0.082).round().clamp(34.0, 64.0) as u32;
-    let sub_sz = (head_sz as f32 * 0.30).round().clamp(14.0, 20.0) as u32;
-    let col_w = (cw as f32 * 0.44).round().clamp(240.0, 480.0) as u32;
-    let inner_w = cw.saturating_sub(pad_x * 2);
-
-    let z = |name: &str| rep.zones.get(name).map(|v| v.busy).unwrap_or(0.5);
-    let left_busy = z("top-left") + z("left") + z("bottom-left");
-    let right_busy = z("top-right") + z("right") + z("bottom-right");
-    let (ed_fade, ed_anchor, ed_align) = if left_busy <= right_busy {
-        ("left", "@left", "left")
-    } else {
-        ("right", "@right", "right")
-    };
-    let ed_col_align = if ed_align == "right" { " align=end" } else { "" };
-
-    let v1 = [
-        format!("canvas {cw}x{ch} palette(dark)"),
-        format!("  img \"{safe_img}\" fit=cover focus=auto | fade({ed_fade}, 0.50, palette(dark, 0.55))"),
-        format!("  col {ed_anchor} margin={pad_y},{pad_x} w={col_w} gap=14{ed_col_align}"),
-        format!("    text \"{safe_title}\" size={head_sz} serif light tracking=1.5 align={ed_align} balance color=#f7f4ee"),
-        if !safe_sub.is_empty() {
-            format!("    text \"{safe_sub}\" size={sub_sz} weight=light align={ed_align} line-height=1.6 color=#e7e2d8dd")
-        } else {
-            String::new()
-        },
-    ]
-    .into_iter()
-    .filter(|s| !s.is_empty())
-    .collect::<Vec<_>>()
-    .join("\n");
-
-    let v_anchor = if z("top-left") <= z("top-right") { "@top-left" } else { "@top-right" };
-    let v_col = rep
-        .zones
-        .get(v_anchor.trim_start_matches('@'))
-        .map(|v| v.text_color)
-        .unwrap_or("#f7f4ee");
-    let v2 = [
-        format!("canvas {cw}x{ch} palette(dark)"),
-        format!("  img \"{safe_img}\" fit=cover focus=auto | fade(bottom, 0.25, palette(dark, 0.55))"),
-        format!("  text \"{safe_title}\" {v_anchor} margin={pad_y},{pad_x} size={head_sz} serif light vertical tracking=8 line-height=1.5 color={v_col}"),
-        if !safe_sub.is_empty() {
-            format!("  text \"{safe_sub}\" @bottom-left margin={pad_y},{pad_x} size={sub_sz} weight=light tracking=1.2 color=auto")
-        } else {
-            String::new()
-        },
-    ]
-    .into_iter()
-    .filter(|s| !s.is_empty())
-    .collect::<Vec<_>>()
-    .join("\n");
-
-    let v3 = [
-        format!("canvas {cw}x{ch} palette(dark)"),
-        format!("  img \"{safe_img}\" fit=cover focus=auto | vignette(0.45) | fade(bottom, 0.48, palette(dark, 0.82))"),
-        format!("  col @bottom-center margin={pad_y},{pad_x} w={inner_w} gap=10 align=center"),
-        format!("    text \"{safe_title}\" size={head_sz} serif light tracking=5 align=center balance color=#f7f4ee"),
-        if !safe_sub.is_empty() {
-            format!("    text \"{safe_sub}\" size={sub_sz} weight=light tracking=2 align=center color=#e7e2d8dd")
-        } else {
-            String::new()
-        },
-    ]
-    .into_iter()
-    .filter(|s| !s.is_empty())
-    .collect::<Vec<_>>()
-    .join("\n");
-
-    let v4 = [
-        format!("canvas {cw}x{ch} #141923"),
-        format!("  img \"{safe_img}\" fit=cover focus=auto | duotone(#141923, #e6dccb) | contrast(1.12) | fade(bottom, 0.45, #141923d0)"),
-        format!("  col @bottom-left margin={pad_y},{pad_x} w={inner_w} gap=12"),
-        format!("    text \"{safe_title}\" size={head_sz} bold tracking=1 balance color=#f5f0e6"),
-        if !safe_sub.is_empty() {
-            format!("    text \"{safe_sub}\" size={sub_sz} weight=light color=#d9d1c3")
-        } else {
-            String::new()
-        },
-    ]
-    .into_iter()
-    .filter(|s| !s.is_empty())
-    .collect::<Vec<_>>()
-    .join("\n");
-
-    Ok(vec![
-        ("01 · Editorial".into(), v1),
-        ("02 · Vertical".into(), v2),
-        ("03 · Cinema".into(), v3),
-        ("04 · Duotone".into(), v4),
-    ])
-}
-
 #[derive(Debug, Clone)]
 pub enum TweakOp {
     Set {
@@ -598,7 +484,7 @@ pub enum TweakOp {
 }
 
 /// Surgically patch a Picta DSL source string by node ID (preserving formatting, comments,
-/// and all untouched lines). Shared by `picta tweak` CLI, MCP `tweak`, and `picta studio`.
+/// and all untouched lines). Shared by `picta tweak` CLI and MCP `tweak`.
 pub fn apply_tweaks(src: &str, ops: &[TweakOp]) -> Result<(String, Vec<String>), String> {
     if ops.is_empty() {
         return Ok((src.to_string(), Vec::new()));
@@ -657,66 +543,6 @@ pub fn apply_tweaks(src: &str, ops: &[TweakOp]) -> Result<(String, Vec<String>),
         out.push('\n');
     }
     Ok((out, changes))
-}
-
-/// Patch a specific 1-based DSL line directly (used by Studio for `timeline` scenes where `dsl::parse` is scene-scoped).
-pub fn patch_dsl_line_at(src: &str, line_no: usize, prop: &str, value: &str) -> Result<String, String> {
-    let mut lines: Vec<String> = src.lines().map(str::to_string).collect();
-    let had_nl = src.ends_with('\n');
-    let idx = line_no.saturating_sub(1);
-    if idx >= lines.len() {
-        return Err(format!("line {line_no} out of range"));
-    }
-    lines[idx] = patch_dsl_line(&lines[idx], prop, value)?;
-    let mut out = lines.join("\n");
-    if had_nl {
-        out.push('\n');
-    }
-    Ok(out)
-}
-
-pub fn nudge_dsl_line_at(src: &str, line_no: usize, dx: f32, dy: f32) -> Result<String, String> {
-    let mut lines: Vec<String> = src.lines().map(str::to_string).collect();
-    let had_nl = src.ends_with('\n');
-    let idx = line_no.saturating_sub(1);
-    if idx >= lines.len() {
-        return Err(format!("line {line_no} out of range"));
-    }
-    let line = &lines[idx];
-    let mut m = crate::dsl::Edges::default();
-    let mut anchor: Option<crate::dsl::Anchor> = None;
-    for tok in line.split_whitespace() {
-        if let Some(a) = tok.strip_prefix('@') {
-            anchor = crate::dsl::Anchor::parse(a).ok();
-        } else if let Some(v) = tok.strip_prefix("margin=") {
-            if let Ok(e) = crate::dsl::Edges::parse(v) {
-                m = e;
-            }
-        }
-    }
-    match anchor {
-        Some(crate::dsl::Anchor::TopRight | crate::dsl::Anchor::Right | crate::dsl::Anchor::BottomRight) => {
-            m.right = (m.right - dx).round();
-        }
-        _ => {
-            m.left = (m.left + dx).round();
-        }
-    }
-    match anchor {
-        Some(crate::dsl::Anchor::BottomLeft | crate::dsl::Anchor::BottomCenter | crate::dsl::Anchor::BottomRight) => {
-            m.bottom = (m.bottom - dy).round();
-        }
-        _ => {
-            m.top = (m.top + dy).round();
-        }
-    }
-    let val = format!("{},{},{},{}", fmt_num(m.top), fmt_num(m.right), fmt_num(m.bottom), fmt_num(m.left));
-    lines[idx] = patch_dsl_line(line, "margin", &val)?;
-    let mut out = lines.join("\n");
-    if had_nl {
-        out.push('\n');
-    }
-    Ok(out)
 }
 
 fn fmt_num(v: f32) -> String {

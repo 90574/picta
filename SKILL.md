@@ -1,6 +1,6 @@
 ---
 name: picta
-description: Create 2D graphics, OG cards, posters, banners, feature grids, and filtered image composites using Picta — a zero-dependency pure-Rust layout engine with smart composition (`focus=auto`, `@auto*`), typography (`balance`, inline `**accent**`/`==mark==`), visual polish (`grad`, `fade`, `glass`, `shadow`, `grain`), one-turn constraint guarantees (`color=auto`, `fit`, `scrim(auto)`), and a deterministic Aesthetic & Visual Oracle. Use when asked to generate or compose 2D images, cards, covers, thumbnails, or analyze existing photos for safe text placement & palettes via CLI (`picta`) or MCP (`render`/`inspect`/`probe`).
+description: Create 2D graphics, OG cards, posters, banners, feature grids, and filtered image composites using Picta — a single-binary pure-Rust layout engine with smart composition (`focus=auto`, `@auto*`), typography (`balance`, inline `**accent**`/`==mark==`), visual polish (`grad`, `fade`, `glass`, `shadow`, `grain`), one-turn constraint guarantees (`color=auto`, `fit`, `scrim(auto)`), and a deterministic Aesthetic & Visual Oracle. Use when asked to generate or compose 2D images, cards, covers, thumbnails, or analyze existing photos for safe text placement & palettes via CLI (`picta`) or MCP (`render`/`inspect`/`probe`).
 ---
 
 # Picta — AI Agent Quick Reference
@@ -17,20 +17,20 @@ Presets, recipes, and aesthetic Oracle `hint`s exist to raise the floor and help
 
 ## Workflow (Always Follow)
 
-1. *(When composing over an existing photo/screenshot or matching a reference layout)* Run `probe` (or `explore` for a 4-direction 2×2 preview sheet) first without burning vision tokens:
-   - CLI: `picta probe photo.jpg [--scaffold[=auto|vertical|cinema]]` or `picta explore photo.jpg --title "..." -o sheet.png`
-   - MCP: `probe(path, base_dir?, scaffold?)` or `explore(path, title, output, ...)`
+1. *(When composing over an existing photo/screenshot or matching a reference layout)* Run `probe` first without burning vision tokens:
+   - CLI: `picta probe photo.jpg [--scaffold[=auto|vertical|cinema]]`
+   - MCP: `probe(path, base_dir?, scaffold?)`
 2. Write DSL (2-space indentation, root line must be `canvas WxH|preset [#bg|grad(...)]`; optional top-level `let k = v` and `---` multi-page separators). Prefer `focus=auto`, `@auto*`, `balance`, `color=auto`, `fit`, and `| scrim(auto)` so output passes WCAG, bounds, and aesthetics on Turn 1.
 3. Run via CLI or MCP:
-   - CLI: `picta render spec.picta -o out.png|.jpg|.webp [--presets ...] [--var k=v] [--scale 2] [--quality 85] [--autofix] [--contact-sheet sheet.png] [--strict]`, `picta tweak spec.picta --set id.prop=val --nudge id=dx,dy [-i] [-o out.png]`, `picta watch spec.picta -o out.png`, `picta studio spec.picta`, `picta batch ...`
-   - MCP: `render(...)`, `inspect(...)`, `tweak(dsl, sets?, nudges?, output?)`, `probe(...)`, `explore(...)` (use `tweak` for surgical micro-edits instead of regenerating the entire DSL!)
+   - CLI: `picta render spec.picta -o out.png|.jpg|.webp [--presets ...] [--var k=v] [--scale 2] [--quality 85] [--autofix] [--contact-sheet sheet.png] [--strict]`, `picta tweak spec.picta --set id.prop=val --nudge id=dx,dy [-i] [-o out.png]`, `picta batch ...`
+   - MCP: `render(...)`, `inspect(...)`, `tweak(dsl, sets?, nudges?, output?)`, `probe(...)` (use `tweak` for surgical micro-edits instead of regenerating the entire DSL!)
 4. Check returned JSON `status` and `diagnostics`:
    - `"warning"` / `"error"` → apply the quantitative `diagnostics[].fix` (or pass `--autofix` / `tweak`) and re-render. If layout is still unclear, pass `--debug dbg.png` and view it.
-   - `"ok"` → **on the final finished render of each round, pass `--open` (CLI) or `open: true` (MCP)** so Picta Studio automatically pops open (or silently live-refreshes the existing Studio tab on `127.0.0.1:7331`) in the user's browser — letting the user fine-tune typography, color, or spacing visually without ever touching a terminal, while saving directly back to both `.picta` and the output image! (Every exported `.png` also embeds its `picta_dsl` metadata chunk so users can drag any Picta PNG back into Studio later.)
+   - `"ok"` → deliver the output image path (CLI exits non-zero automatically if `status` is `"error"`).
 
 ## DSL Reference
 
-### Primitives (11)
+### Primitives (12)
 - `canvas WxH|preset [#hex|grad(#a,#b[,angle])|radial(#c,#e[,cx,cy,r])]` — required root (line 1, column 0). Presets: `og`, `xhs`, `bili`, `square`, `story`, `poster`, `portrait`, `wechat`, `banner`, `a4`. Separate multi-page decks with `---` and declare shared variables with `let k = v` + `{{k|default}}`.
 - `col` / `row` / `rect` — Flexbox containers (`rect` stacks vertically like `col` if it has children).
   - Props: `pad`, `gap`, `align`, `justify`, `w`, `h`, `max-w`, `max-h`, `grow[=N]`, `bg=#hex|grad(...)|radial(...)`, `r`, `border`, `clip`, `blend=normal|multiply|screen|overlay|soft-light|darken|lighten|color-dodge|color-burn|hard-light|difference`, `rotate=<deg>`, `skew=<deg>`, `scale-x=<f>`, `decorative`, `clip-prev`, `@anchor`, `margin`, `id`.
@@ -60,7 +60,7 @@ Anywhere a `#hex` color is accepted (`canvas`, `bg`, `color`, `accent`, `mark`, 
 - `palette(light)` / `palette(light, 0.9)` — soft warm paper tone harmonized with the image
 
 ### Pipe Filters (`| filter(...)`)
-Chainable left-to-right on `img`, `rect`, `col`, or `row`:
+Chainable left-to-right on `img`, `rect`, `col`, `row`, or `text`:
 - `blur(radius)` — Gaussian blur (px)
 - `dim(0..1)` — darken toward black
 - `tint(#hex, 0..1)` — blend solid color tint
@@ -73,7 +73,7 @@ Chainable left-to-right on `img`, `rect`, `col`, or `row`:
 - `grain([strength])` — subtle deterministic film grain (default `0.035`)
 - `duotone(#dark, #light)` — maps luminance between two ink tones
 - `vignette([strength])` — smooth radial lens darkening (default `0.45`)
-- `contrast(factor)` / `saturate(factor)` / `warmth(-1..1)` / `vibrance(-1..1)` / `levels(b, g, w[, ob, ow])` / `sharpen([amount])` — darkroom color grading & sharpening
+- `exposure(ev)` / `contrast(factor)` / `saturate(factor)` / `warmth(-1..1)` / `vibrance(-1..1)` / `levels(b, g, w[, ob, ow])` / `sharpen([amount])` — color grading & sharpening
 - `fill_img("photo.jpg"[, cover|contain|fill])` — fills any node's alpha silhouette (e.g. display text) with a photograph/texture clipping mask
 - `mask(circle|arch|pill)` — geometric alpha masking
 - `mask_img("mask.png"[, invert])` — external depth/cutout mask for 3-layer subject-over-text sandwiches
@@ -86,17 +86,6 @@ Chainable left-to-right on `img`, `rect`, `col`, or `row`:
 - `glow([radius[, #hex]])` — silhouette-accurate outer glow (Screen blended behind text or cutouts)
 - `frame(mac|browser|phone[, #bg])` — restrained device/window framing for screenshots
 - `scrim(auto|0..1)` — (on `text`) paints minimum dark/light rounded scrim behind text when WCAG contrast is too low
-- **Pro Darkroom (fused Linear-f32 & OkLab)**: `exposure(ev)`, `highlights(-1..1)`, `shadows(-1..1)`, `whites(-1..1)`, `blacks(-1..1)`, `wb(temp[, tint])`, `curve([rgb|r|g|b,] x0:y0, ...)`, `hsl(red|orange|yellow|green|aqua|blue|purple|magenta, dh[, ds[, dl]])`, `split_tone(#sh, #hi[, bal[, str]])`, `clarity(-1..1)`, `dehaze(-1..1)`, `denoise(str[, luma])`, `lut("file.cube"[, str])`, `look(portra|chrome|cinestill|noir|clean[, str])`, `color_match("ref.jpg"[, str])`, `auto_tone([str])`, `lens(k1[, ca])`, `auto_cutout([tol[, feather]])`, `perspective(x0,y0, x1,y1, x2,y2, x3,y3)`
-- **Parametric Local Masks** (on `adjust` for non-destructive local grading, multiple masks intersect; on nodes for alpha masking): `mask_radial(cx,cy,rx,ry[,feather[,invert]])`, `mask_linear(x0,y0,x1,y1)`, `mask_luma(lo,hi[,feather])`, `mask_skin([feather])`
-
-## Motion Timeline (`timeline` — Video, Transitions & Audio)
-
-Replace root `canvas` with `timeline <WxH|preset> fps=30 [#bg]` to author multi-scene promo videos (rendered multi-core to `.mp4`/`.webm`/`.gif` via `ffmpeg`, or audited in 1 turn via `--storyboard N --strict`):
-- `scene ["Name"] <dur> [transition=fade|push-left|push-right|push-up|push-down|wipe-*|zoom-in|zoom-out(0.35s)] [camera=zoom(1.0->1.08)|pan(x0,y0->x1,y1)] [bg=...]`
-- `video "clip.mp4" [trim=t0..t1] [speed=1.0] [loop] [vol=0..2]` — supports all `img` layout, `frame(...)`, `perspective(...)` & darkroom filters
-- `audio "bgm.mp3" [at=0s] [trim=t0..t1] [vol=0.6] [fade-in=0.4s] [fade-out=1.2s] [loop]` (at `timeline` root or scene-relative inside `scene`)
-- Per-layer motion: `in=t0..t1`, `tx=`, `ty=`, `scale=`, `alpha=`, `reveal=left|right|top|bottom|center:0..1`, `anim=rise|fade|slide-*|zoom|reveal-*|typewriter(dur, ease|spring)`, `exit=...`, and inline `prop=(a->b @ t0..t1, ease|spring)` on any numeric property or filter arg.
-- Root `adjust | ...` applies a unified color grade across the whole timeline.
 
 ## Visual & Aesthetic Oracle Rules
 
