@@ -1429,7 +1429,84 @@ canvas 600x300 #ffffff
         .unwrap();
         assert_eq!(ok_resp["result"]["isError"], false, "inside resource should pass: {ok_resp}");
         assert!(out_file.exists());
+
+        // Unix symlink escape vectors: dangling leaf symlink writes & symlink-dir + `..` reads
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // 1) Dangling file symlink for output / debug_output / tweak output
+            let fresh_outside = outside_dir.join("fresh_escape.png");
+            let dangle_link = root_dir.join("dangle.png");
+            symlink(&fresh_outside, &dangle_link).unwrap();
+
+            for req in [
+                json!({
+                    "jsonrpc": "2.0", "id": 101, "method": "tools/call",
+                    "params": { "name": "render", "arguments": { "dsl": ok_dsl, "base_dir": ".", "output": "dangle.png" } }
+                }),
+                json!({
+                    "jsonrpc": "2.0", "id": 102, "method": "tools/call",
+                    "params": { "name": "render", "arguments": { "dsl": ok_dsl, "base_dir": ".", "output": "out.png", "debug_output": "dangle.png" } }
+                }),
+                json!({
+                    "jsonrpc": "2.0", "id": 103, "method": "tools/call",
+                    "params": { "name": "tweak", "arguments": { "dsl": ok_dsl, "base_dir": ".", "output": "dangle.png", "sets": [] } }
+                }),
+            ] {
+                let resp = mcp::handle_request_with_root(&req, &mut fc, Some(&root_dir)).unwrap();
+                assert_eq!(resp["result"]["isError"], true, "dangling symlink write must fail: {resp}");
+                assert!(!fresh_outside.exists(), "dangling symlink target must never be created outside root");
+            }
+
+            // 2) Symlinked directory + `..` traversal for img / mask_img / fill_img
+            let outside_sub = outside_dir.join("sub");
+            std::fs::create_dir_all(&outside_sub).unwrap();
+            let dir_link = root_dir.join("ldir");
+            symlink(&outside_sub, &dir_link).unwrap();
+
+            for dsl in [
+                "canvas 200x120 #0f172a\n  img \"ldir/../secret.png\" w=200 h=120 fit=cover\n",
+                "canvas 200x120 #0f172a\n  rect @center w=80 h=80 bg=#ffffff | mask_img(\"ldir/../secret.png\")\n",
+                "canvas 200x120 #0f172a\n  rect @center w=80 h=80 bg=#ffffff | fill_img(\"ldir/../secret.png\")\n",
+            ] {
+                let resp = mcp::handle_request_with_root(
+                    &json!({
+                        "jsonrpc": "2.0", "id": 104, "method": "tools/call",
+                        "params": { "name": "inspect", "arguments": { "dsl": dsl, "base_dir": "." } }
+                    }),
+                    &mut fc,
+                    Some(&root_dir),
+                )
+                .unwrap();
+                assert_eq!(
+                    resp["result"]["isError"], true,
+                    "symlink-dir + `..` read escape must be blocked for:\n{dsl}\ngot: {resp}"
+                );
+            }
+        }
+
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn transformed_skew_and_fractional_scale_auto_scrim_passes_wcag() {
+        let mut fc = FontCtx::new();
+        for dsl in [
+            "canvas 480x240 #808080\n  text \"SKEW FIVE\" @center size=18 color=#ffffff skew=5 | scrim(auto)\n",
+            "canvas 480x240 #808080\n  text \"SKEW TWELVE\" @center size=18 color=#ffffff skew=12 | scrim(auto)\n",
+            "canvas 480x240 #808080\n  text \"SKEW TWENTY\" @center size=18 color=#ffffff skew=20 | scrim(auto)\n",
+            "canvas 480x240 #808080\n  text \"PLAIN TWELVE\" @center size=12 color=#ffffff scale=1.2 | scrim(auto)\n",
+            "canvas 480x240 #808080\n  text \"PLAIN TWELVE\" @center size=12 color=#ffffff scale=1.4 | scrim(auto)\n",
+            "canvas 480x240 #808080\n  text \"PLAIN TWELVE\" @top-left margin=40 size=12 color=#ffffff scale=1.5 | scrim(auto)\n",
+        ] {
+            let rep = execute_dsl(dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+            assert_eq!(
+                rep.status, "ok",
+                "transformed text with scrim(auto) must pass WCAG:\n{dsl}\ngot: {:?}",
+                rep.diagnostics
+            );
+        }
     }
 
     #[test]

@@ -3049,18 +3049,27 @@ fn paint_text_scrim(
         BackdropPoint { r, g, b, lum: relative_luminance(r, g, b) }
     };
 
+    let is_resampled_tf = (scrim_tf.sx - 1.0).abs() > 1e-4
+        || (scrim_tf.sy - 1.0).abs() > 1e-4
+        || scrim_tf.kx.abs() > 1e-4
+        || scrim_tf.ky.abs() > 1e-4;
+    let target_ratio = if is_resampled_tf {
+        min_ratio * 3.3
+    } else {
+        min_ratio + 0.6
+    };
     let chosen_alpha = match strength {
         Some(a) => Some(a),
-        // Leave headroom above min_ratio so sub-pixel thin strokes and textured tiles still pass real-pixel WCAG.
-        None if cur_ratio < min_ratio + 0.6 => {
-            let mut found = 0.90f32;
+        // Leave extra headroom for thin strokes and bilinear-resampled transforms (skew / fractional scale).
+        None if cur_ratio < target_ratio => {
+            let mut found = 0.92f32;
             for cand in [0.35f32, 0.50, 0.65, 0.78, 0.88, 0.95] {
                 let blended = BackdropStats {
                     low: blend_pt(backdrop.low, cand),
                     median: blend_pt(backdrop.median, cand),
                     high: blend_pt(backdrop.high, cand),
                 };
-                if worst_ratio(blended) >= min_ratio + 0.6 {
+                if worst_ratio(blended) >= target_ratio {
                     found = cand;
                     break;
                 }

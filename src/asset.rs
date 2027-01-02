@@ -42,54 +42,54 @@ pub fn resolve_path(base_dir: &Path, src: &str) -> PathBuf {
     }
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
+fn resolve_following_symlinks(path: &Path, depth: u8) -> Result<PathBuf, String> {
+    if depth > 32 {
+        return Err(format!("symlink loop resolving '{}'", path.display()));
+    }
+    let mut cur = PathBuf::new();
     for comp in path.components() {
         match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => cur.push(comp.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp);
+                cur.pop();
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                // Use symlink_metadata (lstat) so even dangling symlinks are followed and checked.
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        let target = std::fs::read_link(&cur)
+                            .map_err(|e| format!("failed reading symlink '{}': {e}", cur.display()))?;
+                        let next = if target.is_absolute() {
+                            target
+                        } else {
+                            cur.parent().unwrap_or_else(|| Path::new("/")).join(target)
+                        };
+                        cur = resolve_following_symlinks(&next, depth + 1)?;
+                    }
                 }
             }
-            other => out.push(other),
         }
     }
-    out
+    Ok(cur)
 }
 
-/// Canonicalize `path` (or its closest existing ancestor) and verify it stays inside `root` when set.
+/// Resolve `path` component-by-component following all symlinks (including dangling leaf symlinks
+/// and symlinked directories before `..`) and verify the final target stays inside `root`.
 pub fn guard_path(path: &Path, root: Option<&Path>) -> Result<PathBuf, String> {
     let Some(root_dir) = root else {
         return Ok(path.to_path_buf());
     };
     let canon_root = std::fs::canonicalize(root_dir)
         .map_err(|e| format!("invalid sandbox --root '{}': {e}", root_dir.display()))?;
-    let resolved = if path.is_absolute() {
-        normalize_lexical(path)
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
     } else {
-        normalize_lexical(&canon_root.join(path))
+        canon_root.join(path)
     };
-    let check_target = if resolved.exists() {
-        std::fs::canonicalize(&resolved)
-            .map_err(|e| format!("path error '{}': {e}", resolved.display()))?
-    } else {
-        let mut anc = resolved.as_path();
-        let mut tail = Vec::new();
-        while !anc.exists() {
-            if let Some(name) = anc.file_name() {
-                tail.push(name.to_os_string());
-            }
-            anc = anc
-                .parent()
-                .ok_or_else(|| format!("invalid path '{}'", resolved.display()))?;
-        }
-        let mut base = std::fs::canonicalize(anc).map_err(|e| format!("path error: {e}"))?;
-        for seg in tail.into_iter().rev() {
-            base.push(seg);
-        }
-        normalize_lexical(&base)
-    };
+    let check_target = resolve_following_symlinks(&abs, 0)?;
     if !check_target.starts_with(&canon_root) {
         return Err(format!(
             "path '{}' is outside allowed MCP --root '{}'",
@@ -121,7 +121,7 @@ fn looks_like_font_path(spec: &str, base_dir: &Path) -> bool {
 }
 
 /// Validate all filesystem resource references (`img`, `font`, `mask_img`, `fill_img`) inside a parsed
-/// `Document` against `root` when sandboxing is enabled.
+/// `Document` against `root` when sandboxing is enabled, rewriting them to their validated paths.
 pub fn validate_doc_paths(doc: &mut Document, base_dir: &Path, root: Option<&Path>) -> Result<(), String> {
     if root.is_none() {
         return Ok(());
@@ -133,7 +133,8 @@ fn validate_nodes(nodes: &mut [Node], base_dir: &Path, root: Option<&Path>) -> R
     for node in nodes {
         match &mut node.kind {
             NodeKind::Img { src, .. } => {
-                resolve_guarded(base_dir, src, root)?;
+                let safe = resolve_guarded(base_dir, src, root)?;
+                *src = safe.to_string_lossy().into_owned();
             }
             NodeKind::Text { font: Some(spec), .. } if looks_like_font_path(spec, base_dir) => {
                 let safe = resolve_guarded(base_dir, spec, root)?;
@@ -141,9 +142,10 @@ fn validate_nodes(nodes: &mut [Node], base_dir: &Path, root: Option<&Path>) -> R
             }
             _ => {}
         }
-        for filter in &node.common.filters {
+        for filter in &mut node.common.filters {
             if let Filter::MaskImg { path, .. } | Filter::FillImg { path, .. } = filter {
-                resolve_guarded(base_dir, path, root)?;
+                let safe = resolve_guarded(base_dir, path, root)?;
+                *path = safe.to_string_lossy().into_owned();
             }
         }
         validate_nodes(&mut node.children, base_dir, root)?;
