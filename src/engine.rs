@@ -148,6 +148,68 @@ pub fn execute_single_page_pixmap(
     Ok((report, pixmap))
 }
 
+/// Parse, validate, scale, and lay out a single page ONCE (for reuse across animated frames).
+pub fn prepare_page_layout(
+    page_src: &str,
+    base_dir: &Path,
+    font_ctx: &mut FontCtx,
+    size_override: Option<(u32, u32)>,
+    scale: f32,
+    sandbox_root: Option<&Path>,
+) -> Result<(dsl::Document, Vec<layout::ResolvedNode>), String> {
+    let expanded = probe::resolve_palette_tokens_guarded(page_src, base_dir, sandbox_root)?;
+    let mut doc = dsl::parse(&expanded)?;
+    asset::validate_doc_paths(&mut doc, base_dir, sandbox_root)?;
+    if let Some((w, h)) = size_override {
+        doc.width = w;
+        doc.height = h;
+    }
+    let scale = scale.clamp(0.25, 4.0);
+    doc.scale_by(scale);
+
+    font_ctx.set_sandbox_root(sandbox_root);
+    let resolved = layout::solve(&doc, font_ctx, base_dir);
+    font_ctx.set_sandbox_root(None);
+    Ok((doc, resolved?))
+}
+
+/// Fast-path render of a pre-resolved scene skipping Visual Oracle inspection (ideal for animation frames).
+pub fn render_resolved_fast(
+    doc: &dsl::Document,
+    resolved: &[layout::ResolvedNode],
+    font_ctx: &mut FontCtx,
+    base_dir: &Path,
+) -> Result<Pixmap, String> {
+    render::render(doc, resolved, font_ctx, base_dir).map(|o| o.pixmap)
+}
+
+/// Render a pre-resolved scene WITH Visual Oracle inspection (used by `--at` / `--storyboard` QA).
+#[allow(clippy::too_many_arguments)]
+pub fn render_resolved_with_oracle(
+    doc: &dsl::Document,
+    resolved: &[layout::ResolvedNode],
+    font_ctx: &mut FontCtx,
+    base_dir: &Path,
+    output: Option<String>,
+    include_nodes: bool,
+    strict: bool,
+    scale: f32,
+) -> Result<(Report, Pixmap), String> {
+    let out = render::render(doc, resolved, font_ctx, base_dir)?;
+    let rep = oracle::inspect(
+        &out.pixmap,
+        resolved,
+        &out.text_samples,
+        font_ctx,
+        output,
+        None,
+        include_nodes,
+        strict,
+        scale,
+    );
+    Ok((rep, out.pixmap))
+}
+
 pub fn execute_tweak(
     src: &str,
     ops: &[workflow::TweakOp],

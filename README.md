@@ -1,6 +1,6 @@
 # Picta
 
-A **pure-Rust single-binary 2D typography & composition engine** (zero external runtime apps) with a deterministic **Visual & Aesthetic Oracle** — built for AI coding agents.
+A **pure-Rust single-binary 2D typography, composition & motion engine** (zero external runtime apps) with a deterministic **Visual & Aesthetic Oracle** — built for AI coding agents.
 
 Image generators excel at lighting and texture, but break Chinese/Latin typography and require re-rolling on every text edit. Picta is the deterministic **typography & finishing layer**: pass a real photograph or clean backdrop, compile a compact indent+pipe DSL into PNG/JPG/WebP in milliseconds, and get a `<200`-token diagnostic JSON so agents self-correct without guessing pixel coordinates.
 
@@ -59,8 +59,11 @@ picta render examples/v04_poster_showcase.picta -o out.jpg --scale 2 --quality 8
 # Export one vertical-CJK poster across multiple platform aspect ratios at once (+ contact sheet)
 picta render examples/showcase_vertical_poster.picta -o out.png --presets poster,og,square --contact-sheet sheet.png --strict
 
-# Data-driven batch rendering from CSV or JSONL template variables ({{title}}, {{ep}})
-picta batch cover.picta --data episodes.jsonl --out-dir out/ --pattern "{_index}.jpg" --quality 85 --contact-sheet sheet.png
+# Data-driven batch rendering from CSV or JSONL template variables ({{title}}, {{ep}}) across parallel workers
+picta batch cover.picta --data episodes.jsonl --out-dir out/ --pattern "{_index}.jpg" --quality 85 --contact-sheet sheet.png --jobs auto
+
+# Render a multi-scene pure-Rust motion timeline to MP4/GIF or inspect a 6-frame storyboard
+picta animate examples/v09_motion_showcase.picta -o out.mp4 --fps 30 --shutter 0.5 --storyboard sheet.png
 
 # Probe a photo for palette, quietest 3x3 @anchor zones, and an editable DSL scaffold
 picta probe examples/assets/arch_light.jpg --scaffold
@@ -136,11 +139,12 @@ canvas poster #d8dce0
 - **Agent Micro-Edit Loop**: **`picta tweak`** patches individual node properties or nudges coordinates without regenerating full DSL
 - **10 Canvas Presets & Production Export**: `og`, `xhs`, `bili`, `square`, `story`, `poster`, `portrait`, `wechat`, `banner`, `a4` — plus one-command `--presets`, Retina `--scale 2`, JPEG `--quality`, PNG/JPG/WebP auto-encoding, multi-page `---` decks + `--contact-sheet`, `{{var}}` templates, `picta batch` (CSV/JSONL), and `--autofix` (auto-applies `clipping`, `text_contrast`, and `orphan_line` fixes)
 - **Smart Composition**: `taffy` Flexbox + 10 explicit anchors + 5 smart auto-avoidance anchors (`@auto`, `@auto-top/bottom/left/right`) + saliency-aware `img focus=auto` cover cropping
-- **Image-Harmonized Palette**: `palette(dominant|accent|dark|light[, alpha])` pulls cohesive surface & accent tokens directly from the photograph into any color slot
-- **Print, Kinetic & Display Typography**: automatic **Pangu CJK-Latin micro-spacing** (opt-out `raw`), `vertical` right-to-left CJK columns, `serif`, multi-level `weight`, `tracking`, `balance`, metallic/gradient text `color=grad(...)`, photo-filled clipping mask `fill_img(...)`, sibling `clip-prev`, hollow/stroked `outline` / `stroke`, 11 blend modes (`multiply`, `screen`, `overlay`, `soft-light`, `difference`, `color-dodge`, etc.), `rotate`, `skew`, `scale-x`, `decorative` edge-bleeding depth layers, inline `**accent**` & `==highlight==`, `color=auto`, `fit`, and `| scrim(auto)` *(for cross-OS pixel determinism or CJK on headless Linux without system CJK fonts, pass explicit `font="/path/to/font.ttf"`)*
-- **Compositor & Finishing Filters**: `grad(...)`, `radial(...)`, `blur`, `dim`, `tint`, `opacity`, `round`, `grayscale`, `fade`, `glass`, `shadow`, `grain`, `duotone`, `vignette`, `exposure`, `contrast`, `saturate`, `warmth`, `vibrance`, `levels`, `sharpen`, `fill_img`, `mask`, `mask_img`, `chroma_key`, `rim_light`, `motion_blur`, `chromatic`, `halftone`, `gradient_map`, `glow`, `frame`, `scrim`
+- **Image-Harmonized Oklab Palette**: `palette(dominant|accent|dark|light[, alpha])` extracts cohesive tones in perceptual Oklab space directly from the photograph into any color slot
+- **Print, Kinetic & Display Typography**: mixed **CJK+Latin script pairing**, automatic **Pangu spacing** & **Mojikumi punctuation compression** (opt-out `raw`), optical size-aware default `line-height`, `vertical` right-to-left CJK columns with optical bbox centering, `serif`, multi-level `weight`, `tracking`, `balance`, Oklab gradient text `color=grad(...)`, photo-filled clipping mask `fill_img(...)`, sibling `clip-prev`, O(W·H) EDT `outline`/`stroke`, 11 blend modes, `rotate`, `skew`, `scale-x`, `decorative` depth layers, inline `**accent**` & `==highlight==`, `color=auto`, `fit`, and soft Gaussian-feathered `| scrim(auto)` *(for cross-OS pixel determinism or CJK on headless Linux without system CJK fonts, pass explicit `font="/path/to/font.ttf"`)*
+- **Oklab Compositor & Darkroom Pipeline**: modular `src/render/` engine with Oklab perceptual gradients + IGN 1-LSB dithering, LUT-fused darkroom grading (`exposure` with filmic highlight rolloff, `levels`, filmic `contrast`, `saturate`, `warmth`, `vibrance`, `duotone`, `gradient_map`), luminance-weighted photographic `grain`, physical 2-layer `shadow`, vibrant specular `glass`, pixel-snapped 1px hairlines, alpha-safe `sharpen`/`chromatic`, O(W·H) `rim_light`, bilinear linear-light `motion_blur`, `chroma_key`, `mask`/`mask_img`, `glow`, `frame`, `vignette`, `halftone`
+- **Lean Pure-Rust Motion Engine (`picta animate`)**: multi-scene `timeline` / `scene` DSL with layout-once per scene fast path, analytical damped `spring(k,c[,m])` & `cubic-bezier(...)` easing, `stagger`, Ken Burns camera, centered-shutter linear-light motion blur, `--at` / `--storyboard N` Oracle QA, and parallel `ffmpeg` stdin piping (`.mp4`/`.webm`/`.gif`)
 - **Reference Scaffold (`probe --scaffold`)**: deterministically infers palette, quiet zones, and editable Picta DSL skeletons (`auto`, `vertical`, `cinema`) with 0 vision tokens
-- **Performance & Footprint**: compact stripped single binary (~3.0 MiB, 6 direct Rust crates, zero external runtime apps, `panic=abort`, subsetted fallback font, O(N) Kovesi 3-pass blur/shadow, cached decoded/fitted/filtered layers, automatic `Rgb8` opaque PNGs; **~30–50 ms** typical card render on Apple Silicon)
+- **Performance & Footprint**: compact stripped single binary (~3.3 MiB, 6 direct Rust crates, zero external runtime apps, `panic=abort`, subsetted fallback font, linear-light reusable-buffer Gaussian blur, cached decoded/fitted/filtered/probe/energy layers, parallel `--jobs` batch & motion rendering, automatic `Rgb8` opaque PNGs)
 
 ---
 
@@ -173,12 +177,14 @@ Hard checks (with quantitative `fix` values):
 
 Advisory aesthetic checks (`severity: "hint"` by default; promoted to `"warning"` via `--strict` / MCP `strict: true`):
 6. **`upscale_blur`** — image rendered at `>1.5x` native resolution.
-7. **`orphan_line`** — multi-line headline ends with a tiny orphan line (suggests `balance`).
+7. **`orphan_line`** — multi-line headline (`>=24px`) or body copy (`>=16px`) ends with a tiny orphan/widow line (suggests `balance`).
 8. **`tight_edge`** — foreground text sits too close to canvas edges.
 9. **`flat_hierarchy`** — multiple text blocks share nearly identical size and weight.
-10. **`box_in_box`** — nested box-in-box card/badge framing.
-11. **`pill_overload`** — `>=3` rounded pill badges cluttering the canvas.
-12. **`low_whitespace`** — foreground mass occupies `>68%` of canvas area.
+10. **`cramped_leading`** — multi-line body text (`<=20px`) has tight `line-height < 1.35`.
+11. **`font_scale_soup`** — `>=6` distinct font size tiers on a single canvas weaken typographic hierarchy.
+12. **`box_in_box`** — nested box-in-box card/badge framing.
+13. **`pill_overload`** — `>=3` pill or micro-badge chips cluttering the canvas.
+14. **`low_whitespace`** — foreground mass occupies `>68%` of canvas area.
 
 ---
 

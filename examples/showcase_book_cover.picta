@@ -1,7 +1,5 @@
 # Example 2: Pure typographic Swiss/Japanese book cover & exhibition poster (900x1200, zero photo, zero PPT clichés)
 canvas 900x1200 #11211b
-  rect @fill bg=#11211b | grain(0.015)
-
   # Single bold architectural mass block (asymmetric off-center plane, zero rounded corners/glow)
   rect @top-right margin=0,0 w=360 h=520 bg=#d9d2c3
     rect @bottom-left w=100 h=100 bg=#c2412d
@@ -18,3 +16,6 @@ canvas 900x1200 #11211b
     row w=100% justify=between align=end
       text "清水模、斜射日光与沉默的墙面" size=18 serif weight=light tracking=1.2 color=#c7d3cc
       text "京都 · 东京" size=14 weight=light tracking=2 color=#9fb3a8
+
+  # Unified archival paper grain across ground, color planes, and typography
+  adjust | grain(0.018)

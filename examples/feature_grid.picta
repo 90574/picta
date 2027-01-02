@@ -1,28 +1,35 @@
-# 3-column feature grid stress test (Flexbox grow + % width + CJK wrapping)
-canvas 1200x630 #0b1120
-  col @center w=1080 pad=24 gap=28
+# 3-column editorial architecture overview (Flexbox grow + % width + CJK/Latin pairing, zero SaaS badge clutter)
+canvas 1200x630 grad(#f7f4ed, #ede8dc, 145deg)
+  col @center w=1040 gap=28
     row w=100% justify=between align=center
-      col gap=6
-        text "Picta Architecture" size=44 color=#f8fafc bold
-        text "纯 Rust 零依赖 2D 排版与视觉体检引擎 · 面向 AI Coding Agents" size=22 color=#94a3b8
-      rect bg=#38bdf8 r=10 pad=8,18
-        text "v0.1.0" size=20 color=#0f172a bold
+      text "PICTA  ·  ARCHITECTURE  OVERVIEW" size=11 weight=medium tracking=3 color=#57534e
+      text "PURE RUST  ·  SINGLE BINARY" size=11 weight=medium tracking=3 color=#9a3412
 
-    row w=100% gap=20
-      col grow bg=#1e293b r=18 pad=28 gap=12 border=#334155:1
-        rect bg=#0ea5e933 r=8 pad=4,12
-          text "01 · DSL" size=16 color=#38bdf8 bold
-        text "缩进块 + 行内管道" size=26 color=#ffffff bold
-        text "免手算像素坐标，比 JSON 节省 3~5 倍 Token，直接用 @center 与 | blur(10) 表达视觉意图。" size=18 color=#cbd5e1 line-height=1.45
+    col w=100% gap=10
+      text "Picta 渲染与排版管线" size=44 serif weight=regular tracking=1 color=#1c1917
+      text "纯 Rust 零依赖 2D 排版、动效与视觉体检引擎 · 面向 AI Coding Agents" size=17 weight=light line-height=1.55 color=#57534e
 
-      col grow bg=#1e293b r=18 pad=28 gap=12 border=#334155:1
-        rect bg=#10b98133 r=8 pad=4,12
-          text "02 · ENGINE" size=16 color=#34d399 bold
-        text "单二进制毫秒出图" size=26 color=#ffffff bold
-        text "内置 taffy Flexbox、cosmic-text 中英混排与 tiny-skia 光栅化，无需 ImageMagick 或浏览器。" size=18 color=#cbd5e1 line-height=1.45
+    rect w=100% h=1 bg=#1c191722
 
-      col grow bg=#1e293b r=18 pad=28 gap=12 border=#334155:1
-        rect bg=#f43f5e33 r=8 pad=4,12
-          text "03 · ORACLE" size=16 color=#fda4af bold
-        text "确定性视觉体检" size=26 color=#ffffff bold
-        text "自动抓出越界裁切、元素重叠、WCAG 低对比度、纯色坏图与缺字形，返回极简 JSON 自修复。" size=18 color=#cbd5e1 line-height=1.45
+    row w=100% gap=40
+      col grow gap=12
+        text "01  ·  DSL" size=11 weight=medium tracking=2.8 color=#9a3412
+        text "缩进块 + 行内管道" size=24 serif weight=regular color=#1c1917
+        text "免手算像素坐标，比 JSON 节省 3~5 倍 Token，直接用 @center 与管道表达构图。" size=16 weight=light color=#44403c line-height=1.65
+
+      col grow gap=12
+        text "02  ·  ENGINE" size=11 weight=medium tracking=2.8 color=#9a3412
+        text "单二进制毫秒出图" size=24 serif weight=regular color=#1c1917
+        text "内置 taffy 排版、中英混排、Oklab 渲染与动效引擎，无需 ImageMagick 或浏览器。" size=16 weight=light color=#44403c line-height=1.65
+
+      col grow gap=12
+        text "03  ·  ORACLE" size=11 weight=medium tracking=2.8 color=#9a3412
+        text "确定性视觉体检" size=24 serif weight=regular color=#1c1917
+        text "自动抓出越界裁切、元素重叠、WCAG 低对比度与版式瑕疵，返回 JSON 自动修复。" size=16 weight=light color=#44403c line-height=1.65
+
+    rect w=100% h=1 bg=#1c191718
+    row w=100% justify=between align=center
+      text "TAFFY FLEXBOX  ·  OKLAB PIPELINE  ·  VISUAL ORACLE" size=11 weight=medium tracking=2.4 color=#57534e
+      text "ZERO EXTERNAL RUNTIME" size=11 weight=medium tracking=2.4 color=#57534e
+
+  adjust | grain(0.012)

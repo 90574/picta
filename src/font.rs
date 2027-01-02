@@ -12,6 +12,8 @@ use crate::dsl::{Align, Color, FontWeight};
 pub struct FontCtx {
     pub font_system: FontSystem,
     pub swash_cache: SwashCache,
+    latin_sans_family: Option<String>,
+    latin_serif_family: Option<String>,
     cjk_sans_family: Option<String>,
     cjk_serif_family: Option<String>,
     loaded_files: HashSet<String>,
@@ -171,16 +173,70 @@ pub struct ShapedText {
     pub metrics: TextMetrics,
 }
 
+/// CJK ideographs & kana (excluding `U+3000..=U+303F` punctuation so Pangu spacing
+/// does not insert bogus gaps before `、` / `。` / `「`).
 fn is_cjk_char(c: char) -> bool {
-    ('\u{2E80}'..='\u{9FFF}').contains(&c) || ('\u{F900}'..='\u{FAFF}').contains(&c)
+    ('\u{2E80}'..='\u{2EFF}').contains(&c)
+        || ('\u{3040}'..='\u{9FFF}').contains(&c)
+        || ('\u{F900}'..='\u{FAFF}').contains(&c)
 }
 
-fn is_latin_or_digit(c: char) -> bool {
-    c.is_ascii_alphanumeric()
+/// Characters belonging to the CJK font family when pairing mixed CJK + Latin runs.
+/// Keeps Latin letters, digits, ASCII spaces, and typographic symbols (`°`, `′`, `″`, `%`, `·`, `—`)
+/// on the crisp Latin serif/sans font while routing CJK ideographs and fullwidth punctuation to CJK.
+fn is_cjk_script(c: char) -> bool {
+    is_cjk_char(c)
+        || ('\u{3000}'..='\u{303F}').contains(&c)
+        || ('\u{FF00}'..='\u{FFEF}').contains(&c)
+        || ('\u{FE10}'..='\u{FE1F}').contains(&c)
+        || ('\u{FE30}'..='\u{FE4F}').contains(&c)
 }
 
-/// Compute cumulative per-glyph horizontal offset combining `tracking` and Pangu CJK-Latin
-/// micro-spacing (`0.18em` between CJK and ASCII alphanumeric glyphs), returning `(offsets, total_extra)`.
+fn is_pangu_latin_left(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '$' | '€' | '£' | '¥')
+}
+
+fn is_pangu_latin_right(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '%' | '°' | '‰')
+}
+
+fn is_cjk_closing_or_trailing_punct(c: char) -> bool {
+    matches!(
+        c,
+        '，' | '。' | '、' | '：' | '；' | '！' | '？' | '）' | '」' | '』' | '》' | '】' | '〉'
+    )
+}
+
+fn mojikumi_max_line_budget(content: &str, size: f32) -> f32 {
+    let mut max_line = 0.0f32;
+    for line in content.split('\n') {
+        let mut line_b = 0.0f32;
+        let mut prev: Option<char> = None;
+        for ch in line.chars() {
+            if let Some(p) = prev {
+                if is_cjk_closing_or_trailing_punct(p) && is_cjk_opening_punct(ch) {
+                    line_b += size * 0.45;
+                } else if (is_cjk_closing_or_trailing_punct(p)
+                    && is_cjk_closing_or_trailing_punct(ch))
+                    || (is_cjk_opening_punct(p) && is_cjk_opening_punct(ch))
+                {
+                    line_b += size * 0.40;
+                }
+            }
+            prev = Some(ch);
+        }
+        max_line = max_line.max(line_b);
+    }
+    max_line
+}
+
+fn is_cjk_opening_punct(c: char) -> bool {
+    matches!(c, '（' | '「' | '『' | '《' | '【' | '〈')
+}
+
+/// Compute cumulative per-glyph horizontal offset combining `tracking`, Pangu CJK-Latin
+/// micro-spacing (`0.18em` between CJK and Latin/digit/`%`/`°`/`$` boundaries), and
+/// Mojikumi adjacent fullwidth CJK punctuation compression (`），`, `。』`, `：「`, etc.).
 pub fn compute_glyph_offsets(
     run: &cosmic_text::LayoutRun<'_>,
     tracking: f32,
@@ -200,10 +256,17 @@ pub fn compute_glyph_offsets(
             acc += tracking;
             if pangu_gap > 0.0 {
                 if let (Some(p), Some(c)) = (prev_last, first_ch) {
-                    if (is_cjk_char(p) && is_latin_or_digit(c))
-                        || (is_latin_or_digit(p) && is_cjk_char(c))
+                    if (is_cjk_char(p) && is_pangu_latin_left(c))
+                        || (is_pangu_latin_right(p) && is_cjk_char(c))
                     {
                         acc += pangu_gap;
+                    } else if is_cjk_closing_or_trailing_punct(p) && is_cjk_opening_punct(c) {
+                        acc -= size * 0.45;
+                    } else if (is_cjk_closing_or_trailing_punct(p)
+                        && is_cjk_closing_or_trailing_punct(c))
+                        || (is_cjk_opening_punct(p) && is_cjk_opening_punct(c))
+                    {
+                        acc -= size * 0.40;
                     }
                 }
             }
@@ -227,22 +290,25 @@ impl FontCtx {
             .load_font_data(include_bytes!("../assets/fallback.ttf").to_vec());
 
         // Prefer clean proportional sans-serif when available on the host OS.
+        let mut latin_sans_family = None;
         for candidate in [
             "Helvetica Neue",
             "SF Pro Text",
-            "PingFang SC",
             "Inter",
             "Noto Sans",
             "DejaVu Sans",
             "Arial",
+            "PingFang SC",
         ] {
             if has_family(&font_system, candidate) {
                 font_system.db_mut().set_sans_serif_family(candidate);
+                latin_sans_family = Some(candidate.to_string());
                 break;
             }
         }
 
         // Prefer clean editorial serif when available on the host OS.
+        let mut latin_serif_family = None;
         for candidate in [
             "Georgia",
             "Baskerville",
@@ -253,6 +319,7 @@ impl FontCtx {
         ] {
             if has_family(&font_system, candidate) {
                 font_system.db_mut().set_serif_family(candidate);
+                latin_serif_family = Some(candidate.to_string());
                 break;
             }
         }
@@ -282,6 +349,8 @@ impl FontCtx {
         Self {
             font_system,
             swash_cache: SwashCache::new(),
+            latin_sans_family,
+            latin_serif_family,
             cjk_sans_family,
             cjk_serif_family,
             loaded_files: HashSet::new(),
@@ -299,6 +368,8 @@ impl FontCtx {
         Self {
             font_system,
             swash_cache: SwashCache::new(),
+            latin_sans_family: None,
+            latin_serif_family: None,
             cjk_sans_family: None,
             cjk_serif_family: None,
             loaded_files: HashSet::new(),
@@ -412,13 +483,23 @@ impl FontCtx {
         style: TextStyle<'_>,
         max_width: Option<f32>,
     ) -> Result<ShapedText, String> {
-        // First shape at `wrap_w`; widen wrap budget slightly for negative tracking so tight
-        // display text doesn't prematurely wrap when re-shaped at its own measured `rect.w`,
-        // and tighten only if positive tracking / Pangu pushes a line past `max_width`.
-        let init_wrap = if style.tracking < 0.0 {
+        // First shape at `wrap_w`; widen wrap budget slightly for negative tracking and Mojikumi
+        // punctuation compression so text doesn't prematurely wrap when re-shaped at its own
+        // measured `rect.w`, and tighten if any line still exceeds `max_width`.
+        let moji_slack = if style.pangu {
+            mojikumi_max_line_budget(content, style.size)
+        } else {
+            0.0
+        };
+        let init_wrap = if style.tracking < 0.0 || moji_slack > 0.0 {
             max_width.map(|mw| {
-                let est_chars = (mw / (style.size * 0.5).max(1.0)).ceil().max(1.0);
-                mw + (-style.tracking) * est_chars
+                let neg_track = if style.tracking < 0.0 {
+                    let est_chars = (mw / (style.size * 0.5).max(1.0)).ceil().max(1.0);
+                    (-style.tracking) * est_chars
+                } else {
+                    0.0
+                };
+                mw + neg_track + moji_slack + 0.5
             })
         } else {
             max_width
@@ -451,14 +532,17 @@ impl FontCtx {
         let line_height = (size * style.line_height).max(size);
         let spans = parse_inline_spans(content);
 
-        let has_cjk = content
-            .chars()
-            .any(|c| ('\u{2E80}'..='\u{9FFF}').contains(&c) || ('\u{F900}'..='\u{FAFF}').contains(&c));
+        let has_cjk = content.chars().any(is_cjk_script);
 
         let chosen_cjk = if style.serif {
             self.cjk_serif_family.as_deref().or(self.cjk_sans_family.as_deref())
         } else {
             self.cjk_sans_family.as_deref()
+        };
+        let chosen_latin = if style.serif {
+            self.latin_serif_family.as_deref()
+        } else {
+            self.latin_sans_family.as_deref()
         };
 
         let target_w = style.weight.to_u16();
@@ -480,13 +564,40 @@ impl FontCtx {
                     Weight::BOLD,
                 ),
             },
-            None => (
-                if style.serif { Family::Serif } else { Family::SansSerif },
-                Weight(target_w),
-                Weight::BOLD,
-            ),
+            None => match chosen_latin {
+                Some(lat) => (
+                    Family::Name(lat),
+                    self.nearest_weight(lat, target_w),
+                    self.nearest_weight(lat, 700),
+                ),
+                None => (
+                    if style.serif { Family::Serif } else { Family::SansSerif },
+                    Weight(target_w),
+                    Weight::BOLD,
+                ),
+            },
         };
         let default_attrs = Attrs::new().family(attrs_family).weight(base_weight);
+
+        // When no explicit `font=` is requested on mixed CJK+Latin text, pair the crisp Latin
+        // serif/sans face for Latin/digits/symbols (`°`, `′`, `″`, `%`, `·`, `—`) with CJK face
+        // for CJK ideographs & fullwidth punctuation.
+        let paired_latin = if family_name.is_none() && has_cjk && chosen_cjk.is_some() {
+            match chosen_latin {
+                Some(lat) => Some((
+                    Attrs::new().family(Family::Name(lat)).weight(self.nearest_weight(lat, target_w)),
+                    self.nearest_weight(lat, 700),
+                )),
+                None => Some((
+                    Attrs::new()
+                        .family(if style.serif { Family::Serif } else { Family::SansSerif })
+                        .weight(Weight(target_w)),
+                    Weight::BOLD,
+                )),
+            }
+        } else {
+            None
+        };
 
         let ct_align = match style.align {
             Align::Start => CtAlign::Left,
@@ -502,24 +613,21 @@ impl FontCtx {
             buffer = Buffer::new(&mut self.font_system, Metrics::new(size, line_height));
             buffer.set_wrap(&mut self.font_system, Wrap::WordOrGlyph);
             buffer.set_size(&mut self.font_system, wrap_w, None);
-            let rich: Vec<(&str, Attrs)> = spans
-                .iter()
-                .map(|sp| {
-                    let mut a = default_attrs;
-                    if sp.bold {
-                        a = a.weight(bold_w);
+            let mut rich: Vec<(&str, Attrs)> = Vec::with_capacity(spans.len() * 2);
+            for sp in &spans {
+                if let Some((lat_attrs, lat_bold_w)) = paired_latin {
+                    for (seg, is_cjk) in split_script_runs(sp.text) {
+                        let (base, bw) = if is_cjk {
+                            (default_attrs, bold_w)
+                        } else {
+                            (lat_attrs, lat_bold_w)
+                        };
+                        rich.push((seg, apply_span_decor(base, sp, bw, accent_ct)));
                     }
-                    if sp.accent {
-                        if let Some(ac) = accent_ct {
-                            a = a.color(ac);
-                        }
-                    }
-                    if sp.mark {
-                        a = a.metadata(1);
-                    }
-                    (sp.text, a)
-                })
-                .collect();
+                } else {
+                    rich.push((sp.text, apply_span_decor(default_attrs, sp, bold_w, accent_ct)));
+                }
+            }
             buffer.set_rich_text(&mut self.font_system, rich, default_attrs, Shaping::Advanced);
             for line in buffer.lines.iter_mut() {
                 line.set_align(Some(ct_align));
@@ -726,7 +834,7 @@ impl FontCtx {
                 if columns.last().unwrap().len() >= max_per_col {
                     columns.push(Vec::new());
                 }
-                let mapped = map_vertical_punct(raw_ch);
+                let mapped = self.resolve_vertical_punct(raw_ch, style);
                 columns.last_mut().unwrap().push((mapped, sp.bold, acc, sp.mark));
             }
         }
@@ -794,12 +902,62 @@ impl FontCtx {
 
         Ok(ShapedVertical { cells, width: total_w, height: total_h, missing_glyphs: missing })
     }
+
+    fn resolve_vertical_punct(&mut self, raw_ch: char, style: TextStyle<'_>) -> char {
+        let mapped = map_vertical_punct(raw_ch);
+        if mapped == raw_ch {
+            return raw_ch;
+        }
+        // Only substitute extended Unicode Vertical Forms (`U+FE10..=U+FE19`) when the active
+        // font stack can actually rasterize them; otherwise keep `raw_ch` to prevent missing_glyph.
+        if ('\u{FE10}'..='\u{FE19}').contains(&mapped) {
+            let mut buf_s = [0u8; 4];
+            let s = mapped.encode_utf8(&mut buf_s);
+            let check_style = TextStyle {
+                tracking: 0.0,
+                align: Align::Start,
+                balance: false,
+                vertical: false,
+                pangu: false,
+                accent: None,
+                ..style
+            };
+            if let Ok(shaped) = self.shape_spans_at(s, check_style, None, None) {
+                if shaped.missing_glyphs.is_empty() {
+                    return mapped;
+                }
+            }
+            return raw_ch;
+        }
+        mapped
+    }
 }
 
 impl Default for FontCtx {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Split a text slice into contiguous `(segment, is_cjk)` runs for script-aware font pairing.
+fn split_script_runs(s: &str) -> Vec<(&str, bool)> {
+    let mut out = Vec::new();
+    let mut iter = s.char_indices();
+    let Some((_, first)) = iter.next() else {
+        return out;
+    };
+    let mut run_start = 0usize;
+    let mut cur_cjk = is_cjk_script(first);
+    for (idx, ch) in iter {
+        let cjk = is_cjk_script(ch);
+        if cjk != cur_cjk {
+            out.push((&s[run_start..idx], cur_cjk));
+            run_start = idx;
+            cur_cjk = cjk;
+        }
+    }
+    out.push((&s[run_start..], cur_cjk));
+    out
 }
 
 fn map_vertical_punct(c: char) -> char {
@@ -817,9 +975,38 @@ fn map_vertical_punct(c: char) -> char {
         '〉' => '﹀',
         '【' => '︻',
         '】' => '︼',
+        '〖' => '︗',
+        '〗' => '︘',
+        '，' => '︐',
+        '、' => '︑',
+        '。' => '︒',
+        '：' => '︓',
+        '；' => '︔',
+        '！' => '︕',
+        '？' => '︖',
         '…' => '⋮',
         other => other,
     }
+}
+
+fn apply_span_decor<'a>(
+    mut a: Attrs<'a>,
+    sp: &InlineSpan<'_>,
+    bold_w: Weight,
+    accent_ct: Option<CtColor>,
+) -> Attrs<'a> {
+    if sp.bold {
+        a = a.weight(bold_w);
+    }
+    if sp.accent {
+        if let Some(ac) = accent_ct {
+            a = a.color(ac);
+        }
+    }
+    if sp.mark {
+        a = a.metadata(1);
+    }
+    a
 }
 
 fn has_family(font_system: &FontSystem, name: &str) -> bool {
@@ -827,4 +1014,101 @@ fn has_family(font_system: &FontSystem, name: &str) -> bool {
         .db()
         .faces()
         .any(|f| f.families.iter().any(|(n, _)| n == name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn script_runs_split_cjk_and_latin_symbols_cleanly() {
+        let runs = split_script_runs("出豆 205°C · 11′45″");
+        assert_eq!(runs, vec![("出豆", true), (" 205°C · 11′45″", false)]);
+        let runs2 = split_script_runs("回温点（88°C），随后");
+        assert_eq!(
+            runs2,
+            vec![("回温点（", true), ("88°C", false), ("），随后", true)]
+        );
+    }
+
+    #[test]
+    fn mojikumi_compresses_adjacent_cjk_punctuation_and_pangu_handles_percent() {
+        let mut fc = FontCtx::new();
+        let style_on = TextStyle {
+            size: 24.0,
+            line_height: 1.4,
+            weight: FontWeight::Regular,
+            serif: false,
+            tracking: 0.0,
+            align: Align::Start,
+            font: None,
+            accent: None,
+            balance: false,
+            vertical: false,
+            pangu: true,
+        };
+        let style_off = TextStyle { pangu: false, ..style_on };
+
+        let moji_on = fc.shape_styled("测试（88°C），随后", style_on, None).unwrap();
+        let moji_off = fc.shape_styled("测试（88°C），随后", style_off, None).unwrap();
+        assert!(
+            moji_on.width < moji_off.width - 4.0,
+            "Mojikumi should compress '），': on={} off={}",
+            moji_on.width,
+            moji_off.width
+        );
+        // Re-shaping at its own measured width must NOT prematurely wrap onto a second line.
+        let reshaped = fc
+            .shape_styled(
+                "豆温在入豆后 1 分 40 秒触及回温点（88°C），随后以近线性爬升至一爆（196°C），发展期控制在 14%。",
+                style_on,
+                None,
+            )
+            .unwrap();
+        let reshaped_at_w = fc
+            .shape_styled(
+                "豆温在入豆后 1 分 40 秒触及回温点（88°C），随后以近线性爬升至一爆（196°C），发展期控制在 14%。",
+                style_on,
+                Some(reshaped.width),
+            )
+            .unwrap();
+        assert_eq!(
+            reshaped_at_w.metrics.line_count, 1,
+            "Mojikumi text reshaped at its measured width must stay on 1 line"
+        );
+
+        let pct_on = fc.shape_styled("增长14%同比", style_on, None).unwrap();
+        let pct_off = fc.shape_styled("增长14%同比", style_off, None).unwrap();
+        assert!(
+            pct_on.width > pct_off.width + 4.0,
+            "Pangu should space CJK adjacent to 14%: on={} off={}",
+            pct_on.width,
+            pct_off.width
+        );
+    }
+
+    #[test]
+    fn vertical_punct_maps_full_set_without_missing_glyphs() {
+        let mut fc = FontCtx::new();
+        let style = TextStyle {
+            size: 32.0,
+            line_height: 1.5,
+            weight: FontWeight::Regular,
+            serif: true,
+            tracking: 4.0,
+            align: Align::Start,
+            font: None,
+            accent: None,
+            balance: false,
+            vertical: true,
+            pangu: true,
+        };
+        let shaped = fc.shape_vertical("「冬日清晨」，雾海。", style, None).unwrap();
+        assert!(
+            shaped.missing_glyphs.is_empty(),
+            "vertical punctuation fallback must avoid missing glyphs: {:?}",
+            shaped.missing_glyphs
+        );
+        assert_eq!(shaped.cells[0].ch, '﹁');
+    }
 }

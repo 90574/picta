@@ -515,6 +515,8 @@ pub enum Filter {
     FillImg {
         path: String,
         fit: Fit,
+        canvas_align: bool,
+        focus: Focus,
     },
     Vibrance(f32),
     Levels {
@@ -1011,7 +1013,7 @@ fn parse_node_line(
             let mut tracking_em: Option<f32> = None;
             let mut align = Align::Start;
             let mut font = None;
-            let mut line_height = 1.25f32;
+            let mut line_height: Option<f32> = None;
             for tok in &tokens[2..] {
                 if tok == "bold" {
                     weight = FontWeight::Bold;
@@ -1082,7 +1084,7 @@ fn parse_node_line(
                 } else if let Some(v) = tok.strip_prefix("font=") {
                     font = Some(v.to_string());
                 } else if let Some(v) = tok.strip_prefix("line-height=") {
-                    line_height = parse_f32(v, "line-height", line_no)?;
+                    line_height = Some(parse_f32(v, "line-height", line_no)?);
                 } else {
                     parse_common(tok, line_no, &mut common, &mut custom_id)?;
                 }
@@ -1097,6 +1099,13 @@ fn parse_node_line(
                 }
             }
             let tracking = tracking_em.map(|e| e * size).unwrap_or(tracking_px);
+            let line_height = line_height.unwrap_or(if size <= 18.0 {
+                1.48
+            } else if size >= 48.0 {
+                1.15
+            } else {
+                1.28
+            });
             NodeKind::Text {
                 content,
                 size,
@@ -1442,6 +1451,10 @@ fn parse_bar_value(v: &str, line_no: usize) -> Result<f32, String> {
     Ok(parse_f32(v, "bar value", line_no)?.clamp(0.0, 1.0))
 }
 
+pub fn parse_filter_expr(seg: &str, line_no: usize) -> Result<Filter, String> {
+    parse_filter(seg, line_no)
+}
+
 fn parse_filter(seg: &str, line_no: usize) -> Result<Filter, String> {
     let (name, args_str) = if let Some(open) = seg.find('(') {
         let close = seg
@@ -1698,17 +1711,36 @@ fn parse_filter(seg: &str, line_no: usize) -> Result<Filter, String> {
             Ok(Filter::RimLight { color, dir, width, strength })
         }
         "fill_img" => {
-            let raw_p = args
-                .first()
-                .ok_or_else(|| format!("line {line_no}: fill_img(\"path\"[, cover|contain|fill]) requires path"))?;
+            let raw_p = args.first().ok_or_else(|| {
+                format!(
+                    "line {line_no}: fill_img(\"path\"[, cover|contain|fill|canvas[, focus]]) requires path"
+                )
+            })?;
             let path = raw_p.trim_matches('"').to_string();
-            let fit = match args.get(1).copied() {
-                None | Some("cover") => Fit::Cover,
-                Some("contain") => Fit::Contain,
-                Some("fill") => Fit::Fill,
-                Some(other) => return Err(format!("line {line_no}: unknown fill_img fit '{other}'")),
+            let (fit, canvas_align, focus) = match args.get(1).copied() {
+                None | Some("cover") => {
+                    let foc = match args.get(2).copied() {
+                        None => Focus::Center,
+                        Some(f) => Focus::parse(f).map_err(|e| format!("line {line_no}: {e}"))?,
+                    };
+                    (Fit::Cover, false, foc)
+                }
+                Some("contain") => (Fit::Contain, false, Focus::Center),
+                Some("fill") => (Fit::Fill, false, Focus::Center),
+                Some("canvas") => {
+                    let foc = match args.get(2).copied() {
+                        None => Focus::Center,
+                        Some(f) => Focus::parse(f).map_err(|e| format!("line {line_no}: {e}"))?,
+                    };
+                    (Fit::Cover, true, foc)
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "line {line_no}: unknown fill_img fit '{other}' (expected cover|contain|fill|canvas)"
+                    ))
+                }
             };
-            Ok(Filter::FillImg { path, fit })
+            Ok(Filter::FillImg { path, fit, canvas_align, focus })
         }
         "vibrance" => {
             let v = match args.first().copied() {

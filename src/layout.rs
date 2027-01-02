@@ -49,6 +49,8 @@ pub struct ResolvedNode {
     pub children: Vec<ResolvedNode>,
 }
 
+type CachedHorizontalText = (Option<f32>, Option<f32>, f32, Arc<ShapedText>);
+
 enum LeafData<'a> {
     Text {
         content: &'a str,
@@ -57,6 +59,10 @@ enum LeafData<'a> {
         fit: bool,
         max_w: Option<f32>,
         max_h: Option<f32>,
+        /// Cached horizontal shape from `measure_leaf`: `(cap_w, avail_h, fitted_size, shaped)`.
+        cached_h: Option<CachedHorizontalText>,
+        /// Cached vertical shape from `measure_leaf`: `(avail_h, shaped)`.
+        cached_v: Option<(Option<f32>, Arc<ShapedVertical>)>,
     },
     Img {
         nat_w: f32,
@@ -220,9 +226,9 @@ fn preload_img_dims(
         if let NodeKind::Img { src, .. } = &n.kind {
             if !out.contains_key(src) {
                 let p = resolve_path(base_dir, src);
-                let dims = image::image_dimensions(&p)
+                let img = load_rgba_cached(&p)
                     .map_err(|e| format!("line {}: cannot read image '{}': {e}", n.line, p.display()))?;
-                out.insert(src.clone(), dims);
+                out.insert(src.clone(), img.dimensions());
             }
         }
         preload_img_dims(&n.children, base_dir, out)?;
@@ -555,7 +561,13 @@ fn resolve_single_node(
         text_metrics: None,
         shaped_text: None,
         shaped_vertical: None,
-        node: node.clone(),
+        node: Node {
+            id: node.id.clone(),
+            line: node.line,
+            kind: node.kind.clone(),
+            common: node.common.clone(),
+            children: Vec::new(),
+        },
         children: Vec::new(),
     })
 }
@@ -655,6 +667,8 @@ fn build_taffy_node<'a>(
                     fit: *fit,
                     max_w: px_max_w,
                     max_h: px_max_h,
+                    cached_h: None,
+                    cached_v: None,
                 },
             )
             .map_err(|e| format!("taffy error on '{}': {e:?}", node.id))?
@@ -692,7 +706,16 @@ fn measure_leaf(
     font_ctx: &mut FontCtx,
 ) -> Size<f32> {
     match ctx {
-        Some(LeafData::Text { content, style, min_size, fit, max_w, max_h }) => {
+        Some(LeafData::Text {
+            content,
+            style,
+            min_size,
+            fit,
+            max_w,
+            max_h,
+            cached_h,
+            cached_v,
+        }) => {
             let avail_h = match (known.height, *max_h) {
                 (Some(h), Some(m)) => Some(h.min(m)),
                 (Some(h), None) => Some(h),
@@ -700,11 +723,24 @@ fn measure_leaf(
                 (None, None) => None,
             };
             if style.vertical {
+                if let Some((ch_cap, ref arc)) = *cached_v {
+                    if ch_cap == avail_h {
+                        return Size {
+                            width: known.width.unwrap_or(arc.width),
+                            height: known.height.unwrap_or(arc.height),
+                        };
+                    }
+                }
                 return match font_ctx.shape_vertical(content, *style, avail_h) {
-                    Ok(v) => Size {
-                        width: known.width.unwrap_or(v.width),
-                        height: known.height.unwrap_or(v.height),
-                    },
+                    Ok(v) => {
+                        let w = v.width;
+                        let h = v.height;
+                        *cached_v = Some((avail_h, Arc::new(v)));
+                        Size {
+                            width: known.width.unwrap_or(w),
+                            height: known.height.unwrap_or(h),
+                        }
+                    }
                     Err(_) => Size::ZERO,
                 };
             }
@@ -719,18 +755,29 @@ fn measure_leaf(
                 (None, Some(m)) => Some(m),
                 (None, None) => None,
             };
+            if let Some((cw, ch_cap, _, ref arc)) = *cached_h {
+                if cw == cap_w && ch_cap == avail_h {
+                    return Size {
+                        width: known.width.unwrap_or(arc.width),
+                        height: known.height.unwrap_or(arc.height),
+                    };
+                }
+            }
             let shaped_res = if *fit {
-                font_ctx
-                    .fit_size_styled(content, *style, *min_size, cap_w, avail_h)
-                    .map(|(_, s)| s)
+                font_ctx.fit_size_styled(content, *style, *min_size, cap_w, avail_h)
             } else {
-                font_ctx.shape_styled(content, *style, cap_w)
+                font_ctx.shape_styled(content, *style, cap_w).map(|s| (style.size, s))
             };
             match shaped_res {
-                Ok(shaped) => Size {
-                    width: known.width.unwrap_or(shaped.width),
-                    height: known.height.unwrap_or(shaped.height),
-                },
+                Ok((fitted_sz, shaped)) => {
+                    let w = shaped.width;
+                    let h = shaped.height;
+                    *cached_h = Some((cap_w, avail_h, fitted_sz, Arc::new(shaped)));
+                    Size {
+                        width: known.width.unwrap_or(w),
+                        height: known.height.unwrap_or(h),
+                    }
+                }
                 Err(_) => Size::ZERO,
             }
         }
@@ -786,7 +833,13 @@ fn extract_resolved(
         _ => None,
     };
 
-    let mut node_clone = node.clone();
+    let mut node_clone = Node {
+        id: node.id.clone(),
+        line: node.line,
+        kind: node.kind.clone(),
+        common: node.common.clone(),
+        children: Vec::new(),
+    };
     let (missing_glyphs, text_metrics, shaped_text, shaped_vertical) = if let NodeKind::Text {
         content,
         size,
@@ -822,33 +875,84 @@ fn extract_resolved(
             vertical: *vertical,
             pangu: *pangu,
         };
+        let target_w = rect.w.max(1.0);
         if *vertical {
-            match font_ctx.shape_vertical(content, ts, cap_h.or(Some(rect.h.max(1.0)))) {
-                Ok(v) => (v.missing_glyphs.clone(), None, None, Some(Arc::new(v))),
-                Err(_) => (Vec::new(), None, None, None),
-            }
-        } else if *fit {
-            match font_ctx.fit_size_styled(content, ts, *min_size, Some(rect.w.max(1.0)), cap_h) {
-                Ok((fitted_sz, shaped)) => {
-                    *size = fitted_sz;
-                    (
-                        shaped.missing_glyphs.clone(),
-                        Some(shaped.metrics.clone()),
-                        Some(Arc::new(shaped)),
-                        None,
-                    )
+            let target_h = cap_h.or(Some(rect.h.max(1.0)));
+            let reused_v = match tree.get_node_context(nid) {
+                Some(LeafData::Text { cached_v: Some((ch_cap, arc)), .. }) => {
+                    let ok = match (ch_cap, target_h) {
+                        (Some(a), Some(b)) => (a - b).abs() <= 1.0,
+                        (None, Some(b)) => arc.height <= b + 1.0,
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if ok { Some(Arc::clone(arc)) } else { None }
                 }
-                Err(_) => (Vec::new(), None, None, None),
+                _ => None,
+            };
+            if let Some(arc) = reused_v {
+                (arc.missing_glyphs.clone(), None, None, Some(arc))
+            } else {
+                match font_ctx.shape_vertical(content, ts, target_h) {
+                    Ok(v) => (v.missing_glyphs.clone(), None, None, Some(Arc::new(v))),
+                    Err(_) => (Vec::new(), None, None, None),
+                }
             }
         } else {
-            match font_ctx.shape_styled(content, ts, Some(rect.w.max(1.0))) {
-                Ok(s) => (
-                    s.missing_glyphs.clone(),
-                    Some(s.metrics.clone()),
-                    Some(Arc::new(s)),
+            let reused_h = match tree.get_node_context(nid) {
+                Some(LeafData::Text { cached_h: Some((cw, ch_cap, fitted_sz, arc)), .. }) => {
+                    let h_ok = *ch_cap == cap_h;
+                    let w_ok = match cw {
+                        Some(w) => (*w - target_w).abs() <= 1.0,
+                        None => {
+                            if *align == Align::Start {
+                                arc.width <= target_w + 1.0
+                            } else {
+                                arc.metrics.line_count <= 1 && (arc.width - target_w).abs() <= 1.0
+                            }
+                        }
+                    };
+                    if h_ok && w_ok {
+                        Some((*fitted_sz, Arc::clone(arc)))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some((fitted_sz, arc)) = reused_h {
+                if *fit {
+                    *size = fitted_sz;
+                }
+                (
+                    arc.missing_glyphs.clone(),
+                    Some(arc.metrics.clone()),
+                    Some(arc),
                     None,
-                ),
-                Err(_) => (Vec::new(), None, None, None),
+                )
+            } else if *fit {
+                match font_ctx.fit_size_styled(content, ts, *min_size, Some(target_w), cap_h) {
+                    Ok((fitted_sz, shaped)) => {
+                        *size = fitted_sz;
+                        (
+                            shaped.missing_glyphs.clone(),
+                            Some(shaped.metrics.clone()),
+                            Some(Arc::new(shaped)),
+                            None,
+                        )
+                    }
+                    Err(_) => (Vec::new(), None, None, None),
+                }
+            } else {
+                match font_ctx.shape_styled(content, ts, Some(target_w)) {
+                    Ok(s) => (
+                        s.missing_glyphs.clone(),
+                        Some(s.metrics.clone()),
+                        Some(Arc::new(s)),
+                        None,
+                    ),
+                    Err(_) => (Vec::new(), None, None, None),
+                }
             }
         }
     } else {

@@ -380,19 +380,7 @@ pub fn compose_contact_sheet(
         }
 
         // Blit thumbnail
-        let mut tpm = Pixmap::new(thumb.width(), thumb.height()).ok_or("thumb alloc failed")?;
-        for (dst, src) in tpm.pixels_mut().iter_mut().zip(thumb.pixels()) {
-            let [r, g, b, a] = src.0;
-            let af = a as f32 / 255.0;
-            if let Some(p) = tiny_skia::PremultipliedColorU8::from_rgba(
-                (r as f32 * af).round().min(a as f32) as u8,
-                (g as f32 * af).round().min(a as f32) as u8,
-                (b as f32 * af).round().min(a as f32) as u8,
-                a,
-            ) {
-                *dst = p;
-            }
-        }
+        let tpm = render::rgba_to_pixmap(thumb)?;
         sheet.draw_pixmap(
             tx as i32,
             ty as i32,
@@ -438,27 +426,24 @@ fn draw_simple_label(
         for run in shaped.buffer.layout_runs() {
             for g in run.glyphs.iter() {
                 let phys = g.physical((0.0, 0.0), 1.0);
-                font_ctx.swash_cache.with_pixels(&mut font_ctx.font_system, phys.cache_key, ct, |px, py, c| {
-                    let a = c.a();
-                    if a == 0 {
-                        return;
-                    }
-                    let tx = ox + phys.x + px;
-                    let ty = oy + run.line_y as i32 + phys.y + py;
-                    if tx < 0 || tx >= tw || ty < 0 || ty >= th {
-                        return;
-                    }
-                    let src_a = a as f32 / 255.0;
-                    let inv_a = 1.0 - src_a;
-                    let idx = (ty * tw + tx) as usize;
-                    let dst = pixels[idx];
-                    let r = (c.r() as f32 * src_a + dst.red() as f32 * inv_a).round().clamp(0.0, 255.0) as u8;
-                    let g = (c.g() as f32 * src_a + dst.green() as f32 * inv_a).round().clamp(0.0, 255.0) as u8;
-                    let b = (c.b() as f32 * src_a + dst.blue() as f32 * inv_a).round().clamp(0.0, 255.0) as u8;
-                    if let Some(np) = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, 255) {
-                        pixels[idx] = np;
-                    }
-                });
+                font_ctx.swash_cache.with_pixels(
+                    &mut font_ctx.font_system,
+                    phys.cache_key,
+                    ct,
+                    |px, py, c| {
+                        let a = ((c.a() as f32) * (color.a as f32 / 255.0))
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        render::blend_glyph_pixel(
+                            pixels,
+                            tw,
+                            th,
+                            ox + phys.x + px,
+                            oy + run.line_y as i32 + phys.y + py,
+                            cosmic_text::Color::rgba(c.r(), c.g(), c.b(), a),
+                        );
+                    },
+                );
             }
         }
     }

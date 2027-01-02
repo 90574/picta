@@ -1,6 +1,6 @@
-# Picta — Design Spec (v0.8)
+# Picta — Design Spec (v0.9)
 
-A pure-Rust, single-binary 2D composition & layout engine built for AI agents.
+A pure-Rust, single-binary 2D composition, layout & motion engine built for AI agents.
 
 Instead of wrapping ImageMagick or Chromium, Picta compiles a compact indent+pipe DSL directly into pixels via deterministic Flexbox + semantic-anchor layout, then runs a pixel-level Visual Oracle that returns a <200-token diagnostic JSON so agents can self-correct without guessing coordinates.
 
@@ -40,7 +40,7 @@ canvas 1200x630 #0f172a
 | `col` / `row` | — | `pad` (`N` or `V,H`), `gap`, `align` (`start\|center\|end`), `justify` (`start\|center\|end\|between`), `w`, `h`, `max-w`, `max-h` (px or `%`), `grow`, `bg` (`#hex`, `grad(...)`, `radial(...)`), `r`, `border` (`#color[:width]`), `clip`, `blend`, `rotate`, `skew`, `scale-x`, `decorative`, `clip-prev`, `@anchor`, `margin`, `id` |
 | `rect` | — | Same box/container props as `col` (acts as single-column box container if it has children). |
 | `img` | `"path"` | `fit` (`cover\|contain\|fill`), `focus` (`auto\|center\|top\|bottom\|left\|right`), `w`, `h`, `blend`, `rotate`, `skew`, `scale-x`, `decorative`, `clip-prev`, `@anchor`, `margin`, `id`, plus `|` filters. |
-| `text` | `"content"` | `size` (default `24`), `fit` / `min-size`, `balance`, `vertical`, `pangu` (default on; opt out with `raw`), `color` (`#hex`, `grad(...)`, or `auto`), `accent`, `mark`, `stroke=#hex[:width]` / `outline[=#hex[:width]]`, `weight`, `serif`, `tracking`, `align`, `font`, `line-height`, `blend`, `rotate`, `skew`, `scale-x`, `decorative`, `clip-prev`, `w`, `max-w`, `max-h`, `@anchor`, `margin`, `id`. |
+| `text` | `"content"` | `size` (default `24`), `fit` / `min-size`, `balance`, `vertical`, `pangu` (default on: CJK-Latin script pairing, Pangu spacing, Mojikumi punctuation compression; opt out with `raw`), `color` (`#hex`, `grad(...)`, or `auto`), `accent`, `mark`, `stroke=#hex[:width]` / `outline[=#hex[:width]]`, `weight`, `serif`, `tracking`, `align`, `font`, `line-height` (optical size-aware default: `1.48` `<=18px`, `1.28` `19..47px`, `1.15` `>=48px`), `blend`, `rotate`, `skew`, `scale-x`, `decorative`, `clip-prev`, `w`, `max-w`, `max-h`, `@anchor`, `margin`, `id`. |
 | `icon` | `<name>` or `path="M..."` | 30 built-in 24×24 Lucide-style monochrome vector icons (plus custom SVG path `M/L/H/V/Q/C/Z`). Props: `size`, `color` (`#hex` or `auto`), `stroke`, `fill`, `blend`, `rotate`, `@anchor`, `margin`, `id`. |
 | `sparkline` | `v1,v2,...` | Minimal vector trend chart. Props: `w`, `h`, `color`, `fill`, `stroke`, `smooth`, `dots`, `blend`, `rotate`, `@anchor`, `margin`, `id`. |
 | `bar` | `0..1 \| N% \| A/B` | Horizontal progress / comparison bar. Props: `w`, `h`, `color` (`#hex` or `grad(...)`), `track`, `r`, `blend`, `rotate`, `@anchor`, `margin`, `id`. |
@@ -54,9 +54,10 @@ canvas 1200x630 #0f172a
 - `clip-prev` — clips this node to the alpha silhouette of the immediately preceding sibling (Photoshop `Alt+Click` clipping mask).
 - `decorative` — marks intentional edge-bleeding background typography, lighting blobs, or cutout depth layers so the Visual Oracle excludes them from foreground `clipping`/`overlap`/`tight_edge`/`low_whitespace` checks.
 
-### Templates & Multi-Page Documents
+### Templates, Multi-Page & Motion Timelines
 - Top-level `let key = value` declares defaults; `{{key}}` and `{{key|default}}` expand before `palette(...)` resolution, overridable by `--var key=value`, batch rows, or MCP `vars`.
 - Separate multiple pages with `---` (or repeated top-level `canvas ...` lines); pass `--contact-sheet sheet.png` to generate a numbered overview grid.
+- Multi-scene motion timelines (`timeline WxH fps=30 [shutter=0.5] [samples=4]` + `scene <dur>s [transition=cut|crossfade|slide-*|zoom-*] [camera=pan|zoom|ken-burns]` + per-node `in=t0..t1`, `anim=fade|rise|drop|slide-*|pop|zoom|spin|wipe-right`, `exit=...`, `ease=...|cubic-bezier(...)|spring(k,c[,m])`, `stagger=<sec>`) use a layout-once per scene fast path, parallel frame rendering, centered-shutter linear-light motion blur, `--at` / `--storyboard N` QA, and zero-dependency `ffmpeg` stdin piping (`.mp4`/`.webm`/`.gif`).
 
 ### Semantic Anchors (`@anchor`)
 
@@ -75,26 +76,26 @@ Applied left-to-right to the node's rasterized bitmap (`img`, `rect`, `col`/`row
 - `opacity(0..1)` — multiply alpha
 - `round(radius)` — clip corners to rounded rect (px)
 - `grayscale()` — luminance desaturation
-- `fade(dir, span [, #hex])` — smoothstep edge fade (`top|bottom|left|right`, `0.05..1.0`; transparent feathering without `#hex`, smooth color scrim with `#hex`)
-- `glass([radius])` — frosted glass blur of underlying rendered pixels clipped to node's rounded rect (default `16`)
-- `shadow([dx, dy, blur, #hex])` — soft drop shadow behind node (default `0, 12, 24, #0000005a`)
-- `grain([strength])` — deterministic subtle film grain (default `0.035`)
+- `fade(dir, span [, #hex])` — IGN-dithered smoothstep edge fade (`top|bottom|left|right`, `0.05..1.0`; transparent feathering without `#hex`, smooth color scrim with `#hex`)
+- `glass([radius])` — frosted glass linear-light blur of underlying pixels with backdrop vibrancy, micro-frost texture, and 1px top-lit specular rim (default `16`)
+- `shadow([dx, dy, blur, #hex])` — physical 2-layer soft drop shadow (contact umbra + ambient penumbra, default `0, 12, 24, #0000005a`)
+- `grain([strength])` — luminance-weighted triangular-PDF photographic film grain peaking in midtones (default `0.035`)
 - `duotone(#dark, #light)` — maps luminance between two ink tones
-- `vignette([strength])` — smooth radial lens darkening (default `0.45`)
-- `contrast(factor)` / `saturate(factor)` / `warmth(-1..1)` / `vibrance(-1..1)` / `levels(black, gamma, white[, out_b, out_w])` / `sharpen([amount])` — color grading & USM sharpening
-- `fill_img("photo.jpg"[, cover|contain|fill])` — fills any node's alpha silhouette (e.g. giant display text) with a photograph/texture clipping mask
+- `vignette([strength])` — smooth IGN-dithered radial lens darkening (default `0.45`)
+- `contrast(factor)` / `saturate(factor)` / `warmth(-1..1)` / `vibrance(-1..1)` / `levels(black, gamma, white[, out_b, out_w])` / `sharpen([amount])` — LUT-accelerated fused color grading (filmic S-curve contrast & alpha-safe USM sharpening)
+- `fill_img("photo.jpg"[, cover|contain|fill|canvas[, auto|center|top|bottom|left|right]])` — fills any node's alpha silhouette with a photograph/texture clipping mask; `canvas` aligns the image 1:1 with a full-bleed `fit=cover` canvas background (using matching `focus`) for seamless chromatic/tonal apertures.
 - `mask(circle|arch|pill)` — geometric alpha masking
 - `mask_img("mask.png"[, invert])` — modulates alpha using an external grayscale/alpha depth or cutout mask
 - `chroma_key(#hex[, tolerance[, feather]])` — edge-feathered chroma-key subject extraction with spill suppression
-- `rim_light(#hex[, left|right|top|bottom|all[, width[, strength]]])` — directional silhouette rim lighting (Screen blended) to seat cutouts into backdrop light
-- `motion_blur(angle, dist)` — directional linear speed blur
-- `chromatic([dx[, dy]])` — RGB chromatic aberration lens shift
+- `rim_light(#hex[, left|right|top|bottom|all[, width[, strength]]])` — O(W·H) directional silhouette rim lighting (Screen blended) to seat cutouts into backdrop light
+- `motion_blur(angle, dist)` — bilinear linear-light directional speed blur
+- `chromatic([dx[, dy]])` — alpha-safe RGB chromatic aberration lens shift
 - `halftone([cell[, angle]])` — graphic print halftone dot screen
-- `gradient_map(#dark, #mid, #light)` — multi-stop luminance color grading
+- `gradient_map(#dark, #mid, #light)` — multi-stop Oklab luminance color grading
 - `glow([radius[, #hex]])` — silhouette-accurate additive outer glow (Screen blended behind text or cutouts)
 - `frame(mac|browser|phone[, #bg])` — restrained device/window bezel framing for screenshots
-- `exposure(ev)` — linear-light EV exposure adjustment
-- `scrim(auto|0..1)` — paints minimum contrasting rounded pill behind `text` when WCAG contrast falls short
+- `exposure(ev)` — linear-light EV exposure adjustment with soft filmic highlight shoulder rolloff
+- `scrim(auto|0..1)` — paints soft Gaussian-feathered, backdrop-harmonized atmospheric veil behind `text` when WCAG contrast falls short
 
 ---
 
@@ -123,21 +124,22 @@ DSL text ──▶ parser (AST) ──▶ layout (taffy + cosmic-text measuremen
 | Image I/O & filters | `image` | PNG, JPEG, WebP only (minimal features) |
 | Serialization | `serde` + `serde_json` | Diagnostic JSON + MCP stdio JSON-RPC |
 
-Single crate, flat `src/` layout:
+Single crate, modular `src/` layout:
 - `src/asset.rs` — path resolution, `--root` sandbox path guard, cached RGBA image store, WCAG luminance/contrast math
-- `src/dsl.rs` — AST + indent/pipe parser
+- `src/dsl.rs` — AST + indent/pipe parser + optical size-aware `line-height` defaults
 - `src/icon.rs` — 30 built-in 24×24 vector icons + compact SVG path parser
-- `src/font.rs` — `cosmic-text` font system init + embedded fallback + text measurement
-- `src/layout.rs` — AST → `taffy` tree + `@anchor`/`@auto*` overlay solver → resolved `Rect`s + cached shaped text
-- `src/probe.rs` — palette extraction, `palette()` resolver, saliency crop, energy map, `--scaffold`
+- `src/font.rs` — `cosmic-text` font system init, mixed CJK+Latin script pairing, Pangu + Mojikumi spacing, vertical CJK punctuation, embedded fallback
+- `src/layout.rs` — AST → `taffy` tree + `@anchor`/`@auto*` overlay solver → resolved `Rect`s + cached `ShapedText` reuse
+- `src/probe.rs` — Oklab-harmonized `palette()` resolver, mtime-cached `probe_image`, `Arc`-cached `EnergyMap`, saliency crop, `--scaffold`
 - `src/qr.rs` — pure-Rust ISO/IEC 18004 QR Code encoder (Byte mode, EC Level M, V1..V10)
 - `src/workflow.rs` — template variables, multi-page splitting, batch CSV/JSONL, contact sheets, typed `--autofix`, surgical `tweak`
-- `src/render.rs` — `tiny-skia` painter + compositor/mask/frame pipe filters + QR/seal/infographic primitives + debug overlay
-- `src/oracle.rs` — 12 deterministic Visual & Aesthetic checks + typed `AutofixAction` + quantitative fix report
-- `src/engine.rs` — shared composition pipeline (`execute_dsl`, `execute_tweak`, contact sheets, status roll-up)
+- `src/render/` — modular 9-file renderer: `mod.rs` (compositor/transforms), `color.rs` (sRGB↔linear LUTs, Oklab, IGN dithering), `cache.rs` (premul Lanczos3 + LRU caches), `shapes.rs` (Oklab gradients, 1px hairline snap, sparkline, QR, seal, frames), `text.rs` (O(W·H) EDT strokes, vertical optical centering), `blur.rs` (linear-light Gaussian, 2-layer shadow, specular glass, bilinear motion blur), `filters.rs` (LUT-fused darkroom pipe, luminance-weighted grain, O(W·H) rim light), `probe_pass.rs` (TextProbe + soft atmospheric `scrim`), `debug.rs` (debug overlay)
+- `src/motion.rs` — pure-Rust multi-scene `timeline` engine (layout-once fast path, analytical springs, `cubic-bezier`, centered-shutter blur, parallel `ffmpeg` pipe & `--storyboard`)
+- `src/oracle.rs` — 14 deterministic Visual & Aesthetic checks + typed `AutofixAction` + quantitative fix report
+- `src/engine.rs` — shared composition pipeline (`execute_dsl`, `execute_tweak`, `prepare_page_layout`, `render_resolved_fast`)
 - `src/mcp.rs` — synchronous stdio JSON-RPC 2.0 MCP server (`render`, `inspect`, `probe`, `tweak`) with `--root` sandbox
 - `src/lib.rs` — crate facade re-exporting the Composition Engine interface
-- `src/main.rs` — thin CLI adapter (`render`, `inspect`, `probe`, `tweak`, `batch`, `mcp`)
+- `src/main.rs` — thin CLI adapter (`render`, `animate`, `inspect`, `probe`, `tweak`, `batch`, `mcp`) with parallel `--jobs` execution
 
 ---
 
@@ -169,11 +171,13 @@ Returns compact JSON (`status`: `"ok" | "warning" | "error"`):
 | `blank_or_alpha` | Output image is single-color (zero variance) or >99% fully transparent | `error` |
 | `missing_glyph` | Any non-whitespace character resolved to unrasterizable glyph / `.notdef` | `error` |
 | `upscale_blur` | Image rendered at `>1.5x` native resolution | `hint` (`warning` with `--strict`) |
-| `orphan_line` | Multi-line text (`size>=24`, without `balance`) ends with a short orphan line (`<28%` max line width) | `hint` (`warning` with `--strict`) |
+| `orphan_line` | Multi-line headline (`>=24px`, autofix `balance`) or body copy (`>=16px`) ends with a tiny orphan/widow line | `hint` (`warning` with `--strict`) |
 | `tight_edge` | Foreground text sits `<2.5%` of short canvas side (`12–24px`) from canvas boundary | `hint` (`warning` with `--strict`) |
 | `flat_hierarchy` | ≥2 foreground text nodes with `max_size/min_size < 1.25` and identical weight | `hint` (`warning` with `--strict`) |
+| `cramped_leading` | Multi-line body text (`<=20px`) has tight `line-height < 1.35` | `hint` (`warning` with `--strict`) |
+| `font_scale_soup` | `>=6` distinct font size tiers on a single canvas weaken typographic hierarchy | `hint` (`warning` with `--strict`) |
 | `box_in_box` | Nested box-in-box framing (`>=2` inner framed boxes or framing depth `>=3`) | `hint` (`warning` with `--strict`) |
-| `pill_overload` | `>=3` rounded pill badges on the canvas | `hint` (`warning` with `--strict`) |
+| `pill_overload` | `>=3` pill or rectangular micro-badge chips cluttering the canvas | `hint` (`warning` with `--strict`) |
 | `low_whitespace` | Foreground mass covers `>68%` of canvas area | `hint` (`warning` with `--strict`) |
 
 `--debug <path>` draws semi-transparent bounding boxes + node IDs (red for errors/warnings, amber for aesthetic hints, cyan for clean nodes) over the rendered image.
@@ -184,11 +188,12 @@ Returns compact JSON (`status`: `"ok" | "warning" | "error"`):
 
 ### CLI
 ```bash
-picta render spec.picta -o out.png [--debug dbg.png] [--presets og,xhs,square] [--var k=v] [--scale 2] [--quality 85] [--autofix] [--contact-sheet sheet.png] [--strict]
+picta render spec.picta -o out.png [--debug dbg.png] [--presets og,xhs,square] [--var k=v] [--scale 2] [--quality 85] [--autofix] [--contact-sheet sheet.png] [--jobs N] [--strict]
+picta animate timeline.picta -o out.mp4|out.gif|dir [--fps 30] [--at SEC] [--storyboard N] [--shutter 0.5] [--samples 4] [--jobs N]
 picta inspect spec.picta [--preset og] [--var k=v] [--scale 2] [--autofix] [--strict]
 picta probe photo.jpg [--scaffold[=auto|vertical|cinema]]
-picta tweak spec.picta --set text#4.size=96 --nudge text#4=0,16 [-i] [-o out.png] [--strict]
-picta batch template.picta --data rows.jsonl --out-dir out/ [--pattern "{_index}.jpg"] [--scale 2] [--quality 85] [--autofix] [--contact-sheet sheet.png]
+picta tweak spec.picta --set text#4.size=96 --nudge text#4=0,12 [-i] [-o out.png] [--strict]
+picta batch template.picta --data rows.jsonl --out-dir out/ [--pattern "{_index}.jpg"] [--scale 2] [--quality 85] [--autofix] [--contact-sheet sheet.png] [--jobs N]
 picta mcp [--root <dir>]
 ```
 Passing `-` reads DSL from stdin.
@@ -206,4 +211,4 @@ Passing `-` reads DSL from stdin.
 Explicitly omitted to keep Picta focused and tiny:
 - Stateful sessions / `tx` partial-patch rollback (re-rendering takes <50 ms).
 - Bundling multi-MB CJK font blobs inside the binary (system fonts + `missing_glyph` catch it).
-- Full SVG DOM/CSS engine, animations, or async runtime (`tokio`).
+- Full SVG DOM/CSS engine, interactive GUI Studio, or async runtime (`tokio`).

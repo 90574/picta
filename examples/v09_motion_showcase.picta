@@ -1,0 +1,36 @@
+# Picta v0.9 Pure-Rust Motion Showcase (5.0s @ 30fps, 1280x720)
+# Render full MP4:   picta animate examples/v09_motion_showcase.picta -o /tmp/v09_motion_showcase.mp4
+# Audit storyboard:  picta animate examples/v09_motion_showcase.picta --storyboard 6 -o /tmp/v09_storyboard.png --strict
+timeline 1280x720 fps=30 shutter=0.5 samples=4 #0a0c10
+  scene "Stillness & Light" 1.9s camera=ken-burns(1.0->1.06, -14, -8)
+    img "assets/arch_light.jpg" fit=cover | fade(left, 0.58, #0d0f13e6)
+    row @top-center margin=36,56 w=1168 justify=between align=center anim=fade(0.3s)
+      text "PICTA  MOTION  ·  NO. 09" size=11 weight=medium tracking=3.2 color=#f5f2eb
+      text "1280×720  ·  30 FPS" size=11 weight=medium tracking=3.2 color=#f5f2eb
+    col @left margin=56 w=410 gap=18
+      rect w=36 h=2 bg=#e7c593 anim=wipe-right(0.35s, expo-out)
+      text "光影成诗\nMotion in Rust" size=58 serif weight=light tracking=2 line-height=1.18 color=#f7f4ee in=0.05s anim=rise(0.5s, spring(240,18), 34)
+      text "Pure-Rust 2D layout & Oklab darkroom.\nCompiled once, streamed at 55+ fps." size=15 weight=light line-height=1.6 color=#e8e4dc in=0.65s anim=rise(0.45s, expo-out, 20)
+
+  scene "Night Telemetry" 1.9s transition=slide-left(0.3s) camera=zoom(1.0->1.05)
+    img "assets/f1_night_rain.jpg" fit=cover | contrast(1.06) | fade(top, 0.34, #090c12d8) | fade(bottom, 0.16, #090c1288)
+    col @top-left margin=48,64 w=520 gap=10 stagger=0.10s
+      text "PURE-RUST  ENGINE" size=12 weight=bold tracking=3.4 color=#f87171 anim=wipe-right(0.35s)
+      text "338 KM/H\nZERO BROWSER" size=64 font="Helvetica Neue" bold tracking=-1 line-height=1.06 color=#f8fafc anim=rise(0.45s, spring(260,20), 32)
+    col @top-right margin=52,64 w=320 gap=10 align=end in=0.72s anim=rise(0.45s, expo-out, 18)
+      row w=100% justify=between align=center
+        text "SHUTTER  180°" size=10 weight=medium tracking=2.8 color=#cbd5e1
+        text "55.0 FPS" size=11 weight=bold tracking=2.2 color=#f8fafc
+      rect w=100% h=1 bg=#ffffff38
+      sparkline 64,68,72,70,79,84,82,91,96,99 w=320 h=28 color=#f87171 fill=#f8717128 stroke=1.8 smooth dots
+      text "Layout-once scenes · Linear-light blur" size=11 weight=light tracking=0.4 color=#cbd5e1 align=right
+
+  scene "Quiet Horizon" 1.8s transition=crossfade(0.3s) camera=ken-burns(1.08->1.02, 0, -6)
+    img "assets/misty_sea.jpg" fit=cover | fade(top, 0.68, #e6e9efcc)
+    col @top-center margin=112,64 w=780 gap=16 align=center
+      rect w=44 h=1 bg=#0f172a88 in=0.10s anim=wipe-right(0.35s)
+      text "PICTA  v0.8" size=76 font="Helvetica Neue" bold tracking=6 color=grad(#0f172a, #1d4ed8, 135) align=center in=0.15s anim=rise(0.5s, spring(220,18), 32)
+      text "无浏览器 · 多核直出 · 3.3 MB 单文件" size=18 serif weight=light tracking=2.5 color=#1e293b align=center in=0.78s anim=fade(0.45s)
+      text "picta animate showcase.picta -o out.mp4" size=14 weight=medium tracking=1.4 color=#334155 align=center in=0.95s anim=rise(0.4s, expo-out, 16)
+
+  adjust | vibrance(0.08) | grain(0.025)

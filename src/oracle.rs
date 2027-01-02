@@ -215,11 +215,12 @@ pub fn inspect(
             }
         }
 
-        if let NodeKind::Text { size, balance, weight, .. } = &n.node.kind {
-            fg_texts.push((*size, *weight));
+        if let NodeKind::Text { size, balance, weight, line_height, vertical, .. } = &n.node.kind {
+            let logical_size = *size * inv_export_scale;
+            fg_texts.push((logical_size, *weight));
 
-            // Aesthetic: orphan_line
-            if !balance && *size >= 24.0 {
+            // Aesthetic: orphan_line (headlines >= 24px with autofix, plus body copy >= 16px widows)
+            if !balance && !vertical && logical_size >= 16.0 {
                 if let Some(m) = &n.text_metrics {
                     if m.line_count >= 2 && m.max_line_w > 1.0 {
                         let ratio = m.last_line_w / m.max_line_w;
@@ -229,7 +230,19 @@ pub fn inspect(
                             .chars()
                             .any(|c| ('\u{2E80}'..='\u{9FFF}').contains(&c) || ('\u{F900}'..='\u{FAFF}').contains(&c));
                         let short_latin = !trimmed.contains(char::is_whitespace) && non_ws <= 4;
-                        if ratio < 0.28 && ((has_cjk && non_ws <= 2) || (!has_cjk && short_latin)) {
+                        let max_ratio = if logical_size >= 24.0 { 0.28 } else { 0.22 };
+                        if ratio < max_ratio && ((has_cjk && non_ws <= 2) || (!has_cjk && short_latin)) {
+                            let (fix, autofix) = if logical_size >= 24.0 {
+                                (
+                                    "Add 'balance' to this text node to even out line lengths.",
+                                    Some(AutofixAction::EnableBalance),
+                                )
+                            } else {
+                                (
+                                    "Rephrase slightly, adjust container width, or add 'balance' to avoid a trailing widow.",
+                                    None,
+                                )
+                            };
                             diags.push(Diagnostic::new(
                                 n.id.clone(),
                                 "orphan_line",
@@ -239,10 +252,29 @@ pub fn inspect(
                                     trimmed,
                                     ratio * 100.0
                                 ),
-                                "Add 'balance' to this text node to even out line lengths.",
-                                Some(AutofixAction::EnableBalance),
+                                fix,
+                                autofix,
                             ));
                         }
+                    }
+                }
+            }
+
+            // Aesthetic: cramped_leading (multi-line body copy <= 20px with tight line-height < 1.35)
+            if !vertical && logical_size <= 20.0 && *line_height < 1.35 {
+                if let Some(m) = &n.text_metrics {
+                    if m.line_count >= 2 {
+                        diags.push(Diagnostic::new(
+                            n.id.clone(),
+                            "cramped_leading",
+                            aesthetic_sev,
+                            format!(
+                                "Multi-line body text ({:.0}px) has tight line-height {:.2} (< 1.35)",
+                                logical_size, line_height
+                            ),
+                            "Increase line-height to 1.45–1.65 for comfortable multi-line readability.",
+                            None,
+                        ));
                     }
                 }
             }
@@ -306,8 +338,36 @@ pub fn inspect(
         }
     }
 
+    // Aesthetic: font_scale_soup (>= 6 distinct type-scale tiers on a single canvas;
+    // adjacent sizes within 1px are clustered into one tier so micro-labels like 10px/11px don't false-fire)
+    if fg_texts.len() >= 6 {
+        let mut sizes: Vec<i32> = fg_texts.iter().map(|(s, _)| s.round() as i32).collect();
+        sizes.sort_unstable();
+        sizes.dedup();
+        let mut tiers: Vec<i32> = Vec::new();
+        for sz in &sizes {
+            if tiers.last().map(|&prev| *sz - prev > 1).unwrap_or(true) {
+                tiers.push(*sz);
+            }
+        }
+        if tiers.len() >= 6 {
+            let list = tiers.iter().map(|s| format!("{s}px")).collect::<Vec<_>>().join(", ");
+            diags.push(Diagnostic::new(
+                "canvas",
+                "font_scale_soup",
+                aesthetic_sev,
+                format!(
+                    "{} distinct font size tiers ({list}) weaken typographic hierarchy",
+                    tiers.len()
+                ),
+                "Consolidate to a deliberate 3–4 step type scale (e.g. display, heading, body, caption).",
+                None,
+            ));
+        }
+    }
+
     // Anti-AI-slop aesthetic checks: box_in_box, pill_overload, low_whitespace
-    check_anti_slop(nodes, cw, ch, aesthetic_sev, &mut diags);
+    check_anti_slop(nodes, cw, ch, inv_export_scale, aesthetic_sev, &mut diags);
 
     // 2. Sibling foreground overlap
     // ponytail: O(n^2) within each sibling group; switch to sweep-line if a container has >100 siblings.
@@ -512,13 +572,41 @@ fn is_framed_box(n: &ResolvedNode) -> bool {
     }
 }
 
-fn is_pill_badge(n: &ResolvedNode) -> bool {
-    if !is_framed_box(n) || n.rect.h > 46.0 || n.rect.w <= 8.0 || n.rect.h <= 8.0 {
+fn has_short_badge_content(n: &ResolvedNode) -> bool {
+    if n.children.is_empty() || n.children.len() > 2 {
+        return false;
+    }
+    let mut saw_text = false;
+    for child in &n.children {
+        match &child.node.kind {
+            NodeKind::Text { content, .. } => {
+                if content.chars().count() > 24 || content.contains('\n') {
+                    return false;
+                }
+                saw_text = true;
+            }
+            NodeKind::Icon { .. } => {}
+            _ => return false,
+        }
+    }
+    saw_text
+}
+
+fn is_pill_badge(n: &ResolvedNode, inv_export_scale: f32) -> bool {
+    if !is_framed_box(n) {
+        return false;
+    }
+    let lw = n.rect.w * inv_export_scale;
+    let lh = n.rect.h * inv_export_scale;
+    if lh > 46.0 || lw <= 8.0 || lh <= 8.0 {
         return false;
     }
     match &n.node.kind {
         NodeKind::Col(bp) | NodeKind::Row(bp) | NodeKind::Rect(bp) => {
-            bp.radius >= 99.0 || bp.radius >= n.rect.w.min(n.rect.h) * 0.45
+            let lr = bp.radius * inv_export_scale;
+            let is_pill = lr >= 99.0 || lr >= lw.min(lh) * 0.45;
+            let is_chip = lr >= 4.0 && lw <= 240.0 && lw >= lh * 1.15 && has_short_badge_content(n);
+            is_pill || is_chip
         }
         _ => false,
     }
@@ -539,6 +627,7 @@ fn check_anti_slop(
     nodes: &[ResolvedNode],
     cw: f32,
     ch: f32,
+    inv_export_scale: f32,
     sev: &'static str,
     diags: &mut Vec<Diagnostic>,
 ) {
@@ -546,11 +635,13 @@ fn check_anti_slop(
     let mut box_in_box_nodes: Vec<(String, usize)> = Vec::new();
     let mut occ = [false; 64 * 64];
 
+    #[allow(clippy::too_many_arguments)]
     fn walk(
         nodes: &[ResolvedNode],
         framed_depth: usize,
         cw: f32,
         ch: f32,
+        inv_export_scale: f32,
         pill_count: &mut usize,
         box_in_box_nodes: &mut Vec<(String, usize)>,
         occ: &mut [bool; 64 * 64],
@@ -567,7 +658,7 @@ fn check_anti_slop(
                     box_in_box_nodes.push((n.id.clone(), inner_boxes.max(next_depth)));
                 }
             }
-            if is_pill_badge(n) {
+            if is_pill_badge(n, inv_export_scale) {
                 *pill_count += 1;
             }
 
@@ -595,11 +686,29 @@ fn check_anti_slop(
                     }
                 }
             }
-            walk(&n.children, next_depth, cw, ch, pill_count, box_in_box_nodes, occ);
+            walk(
+                &n.children,
+                next_depth,
+                cw,
+                ch,
+                inv_export_scale,
+                pill_count,
+                box_in_box_nodes,
+                occ,
+            );
         }
     }
 
-    walk(nodes, 0, cw, ch, &mut pill_count, &mut box_in_box_nodes, &mut occ);
+    walk(
+        nodes,
+        0,
+        cw,
+        ch,
+        inv_export_scale,
+        &mut pill_count,
+        &mut box_in_box_nodes,
+        &mut occ,
+    );
 
     if let Some((node_id, count)) = box_in_box_nodes.into_iter().next() {
         diags.push(Diagnostic::new(
@@ -617,8 +726,8 @@ fn check_anti_slop(
             "canvas",
             "pill_overload",
             sev,
-            format!("{pill_count} rounded pill badges create template clutter"),
-            "Replace pill badges with plain wide-tracked small text (size=10..12 tracking=2.5) and a 1px hairline.",
+            format!("{pill_count} pill/badge chips create template clutter"),
+            "Replace pill/badge chips with plain wide-tracked small text (size=10..12 tracking=2.5) and a 1px hairline.",
             None,
         ));
     }
@@ -689,3 +798,39 @@ fn check_blank_or_alpha(pm: &Pixmap, diags: &mut Vec<Diagnostic>) {
 
 #[allow(dead_code)]
 fn _rect_unused(_: RectF) {}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crate::engine::{execute_dsl, RunOptions};
+    use crate::font::FontCtx;
+
+    #[test]
+    fn oracle_catches_micro_badge_chips_cramped_leading_and_font_scale_soup() {
+        let dsl = r#"
+canvas 1200x630 #0b1120
+  col @center w=1040 pad=24 gap=20
+    row w=100% gap=12
+      rect bg=#0ea5e933 r=8 pad=4,12
+        text "01 · DSL" size=15 color=#38bdf8 bold
+      rect bg=#10b98133 r=8 pad=4,12
+        text "02 · ENGINE" size=15 color=#34d399 bold
+      rect bg=#f43f5e33 r=8 pad=4,12
+        text "03 · ORACLE" size=15 color=#fda4af bold
+    text "Main Headline" size=48 color=#ffffff bold
+    text "Subhead" size=32 color=#e2e8f0
+    text "Section" size=24 color=#e2e8f0
+    text "Lead copy that wraps across multiple lines with intentionally cramped line-height for readability verification in the visual oracle." size=18 max-w=380 line-height=1.15 color=#cbd5e1
+    text "Small note" size=12 color=#94a3b8
+    text "Micro caption" size=10 color=#94a3b8
+"#;
+        let mut fc = FontCtx::new();
+        let rep = execute_dsl(dsl, Path::new("."), &mut fc, RunOptions::default()).unwrap();
+        let rules: Vec<&str> = rep.diagnostics.iter().map(|d| d.rule).collect();
+        assert!(rules.contains(&"pill_overload"), "expected micro-badge pill_overload: {rules:?}");
+        assert!(rules.contains(&"cramped_leading"), "expected cramped_leading: {rules:?}");
+        assert!(rules.contains(&"font_scale_soup"), "expected font_scale_soup: {rules:?}");
+        assert_eq!(rep.status, "ok", "hints alone must keep status=ok");
+    }
+}

@@ -14,6 +14,7 @@ Presets, recipes, and aesthetic Oracle `hint`s exist to raise the floor and help
 2. **Frameless first ("用块不用框")**: On full-bleed photography, place typography directly in the quiet negative space (adding a gentle edge `| fade(...)` only if contrast needs help). Only reach for cards/glass when the layout truly benefits from them.
 3. **Harmonize colors from the image**: Use `palette(dominant|accent|dark|light[, alpha])` to stay cohesive with real photography, or choose an intentional palette of your own.
 4. **Explore typography freely**: Combine `serif`, `weight=light..bold`, `tracking`, `vertical`, `balance`, and custom `font="/path/to.ttf"` to match the subject's voice.
+5. **Clipping & masking craft**: Never trap a recognizable subject (car, person, product) inside narrow text strokes over a blank wall or duplicate the same photograph twice on one canvas. Either fill monumental display type with pure texture/light (stone, mist, shadows), or pair a full-bleed darkroom base with `fill_img("photo.jpg", canvas[, focus])` so the clipped chromatic/tonal aperture stays 1:1 continuous and legible with the full scene.
 
 ## Workflow (Always Follow)
 
@@ -22,7 +23,7 @@ Presets, recipes, and aesthetic Oracle `hint`s exist to raise the floor and help
    - MCP: `probe(path, base_dir?, scaffold?)`
 2. Write DSL (2-space indentation, root line must be `canvas WxH|preset [#bg|grad(...)]`; optional top-level `let k = v` and `---` multi-page separators). Prefer `focus=auto`, `@auto*`, `balance`, `color=auto`, `fit`, and `| scrim(auto)` so output passes WCAG, bounds, and aesthetics on Turn 1.
 3. Run via CLI or MCP:
-   - CLI: `picta render spec.picta -o out.png|.jpg|.webp [--presets ...] [--var k=v] [--scale 2] [--quality 85] [--autofix] [--contact-sheet sheet.png] [--strict]`, `picta tweak spec.picta --set id.prop=val --nudge id=dx,dy [-i] [-o out.png]`, `picta batch ...`
+   - CLI: `picta render spec.picta -o out.png|.jpg|.webp [--presets ...] [--var k=v] [--scale 2] [--quality 85] [--autofix] [--contact-sheet sheet.png] [--jobs N] [--strict]`, `picta animate timeline.picta -o out.mp4|.gif|dir [--fps 30] [--at SEC] [--storyboard N] [--shutter 0.5] [--jobs N]`, `picta tweak spec.picta --set id.prop=val --nudge id=dx,dy [-i] [-o out.png]`, `picta batch ...`
    - MCP: `render(...)`, `inspect(...)`, `tweak(dsl, sets?, nudges?, output?)`, `probe(...)` (use `tweak` for surgical micro-edits instead of regenerating the entire DSL!)
 4. Check returned JSON `status` and `diagnostics`:
    - `"warning"` / `"error"` → apply the quantitative `diagnostics[].fix` (or pass `--autofix` / `tweak`) and re-render. If layout is still unclear, pass `--debug dbg.png` and view it.
@@ -37,8 +38,8 @@ Presets, recipes, and aesthetic Oracle `hint`s exist to raise the floor and help
 - `img "path"` — PNG/JPG/WebP.
   - Props: `fit=cover|contain|fill`, `focus=auto|center|top|bottom|left|right`, `w`, `h`, `blend`, `rotate`, `skew`, `scale-x`, `decorative`, `clip-prev`, `@anchor`, `margin`, `id`.
   - Direct child of `canvas` with no `@anchor`/`w`/`h` fills the canvas as a background layer.
-- `text "content"` — auto-wrapping text (`\n`, `**accent/bold**`, `==highlight==`, and automatic Pangu CJK-Latin spacing; pass `raw` to disable Pangu).
-  - Props: `size=N`, `fit` / `min-size=N`, `balance`, `vertical`, `color=#hex|grad(...)|auto`, `accent=#hex`, `mark=#hex`, `stroke=#hex[:width]`, `outline[=#hex[:width]]`, `weight=thin|light|regular|medium|semibold|bold|black`, `serif`, `tracking=N|Nem`, `align=left|center|right`, `font="Family or /path.ttf"`, `line-height=1.25`, `blend`, `rotate`, `skew`, `scale-x`, `decorative`, `clip-prev`, `w`, `max-w`, `max-h`, `@anchor`, `margin`, `id`.
+- `text "content"` — auto-wrapping text (`\n`, `**accent/bold**`, `==highlight==`, mixed CJK+Latin script pairing, automatic Pangu spacing + Mojikumi punctuation compression; pass `raw` to opt out).
+  - Props: `size=N`, `fit` / `min-size=N`, `balance`, `vertical`, `color=#hex|grad(...)|auto`, `accent=#hex`, `mark=#hex`, `stroke=#hex[:width]`, `outline[=#hex[:width]]`, `weight=thin|light|regular|medium|semibold|bold|black`, `serif`, `tracking=N|Nem`, `align=left|center|right`, `font="Family or /path.ttf"`, `line-height` (optical default: `1.48` `<=18px`, `1.28` `19..47px`, `1.15` `>=48px`), `blend`, `rotate`, `skew`, `scale-x`, `decorative`, `clip-prev`, `w`, `max-w`, `max-h`, `@anchor`, `margin`, `id`.
 - `icon <name>` or `icon path="M..."` — 30 built-in monochrome vector icons (`check`, `x`, `plus`, `minus`, `arrow-right`, `arrow-left`, `arrow-up`, `arrow-down`, `arrow-up-right`, `chevron-right`, `star`, `heart`, `bolt`, `sparkle`, `flame`, `clock`, `calendar`, `chart`, `trending-up`, `code`, `terminal`, `shield`, `lock`, `globe`, `search`, `layers`, `eye`, `info`, `alert`, `award`) + custom 24×24 SVG path escape hatch.
   - Props: `size=24`, `color=#hex|auto`, `stroke=2`, `fill`, `blend`, `rotate`, `@anchor`, `margin`, `id`.
 - `sparkline v1,v2,...` — vector trend line / area sparkline. Props: `w`, `h`, `color`, `fill`, `stroke`, `smooth`, `dots`, `blend`, `rotate`, `@anchor`, `margin`, `id`.
@@ -46,6 +47,7 @@ Presets, recipes, and aesthetic Oracle `hint`s exist to raise the floor and help
 - `qr "payload"` — pure-Rust ISO/IEC 18004 scannable QR code. Props: `size=120`, `color=#18181b`, `bg=#ffffff|none`, `dots`, `quiet=2`, `r=6`, `blend`, `rotate`, `@anchor`, `margin`, `id`.
 - `seal "印文"` — traditional Chinese/Japanese square chop stamp (1–4 chars). Props: `size=56`, `color=#b83220eb`, `style=baiwen|zhuwen` (shorthands `baiwen`/`zhuwen`), `r=4`, `rough`/`clean`, `blend`, `rotate`, `@anchor`, `margin`, `id`.
 - `adjust | ...` — non-destructive global adjustment layer applying its filter stack across all previously rendered layers.
+- `timeline WxH fps=30 [shutter=0.5] [samples=4]` + `scene <dur>s [transition=cut|crossfade|slide-*|zoom-*] [camera=pan|zoom|ken-burns]` — pure-Rust multi-scene motion DSL (per-node `in=t0..t1`, `anim=fade|rise|drop|slide-*|pop|zoom|spin|wipe-right`, `exit=...`, `ease=linear|ease-out|expo-out|quint-out|back-out|cubic-bezier(...)|spring(k,c[,m])`, `stagger=<sec>`). Run with `picta animate` (supports `--storyboard N` and `--at SEC` Oracle checks).
 
 ### Semantic Anchors (`@anchor`)
 Overlay relative to parent (excluded from sibling flex flow):
@@ -67,14 +69,14 @@ Chainable left-to-right on `img`, `rect`, `col`, `row`, or `text`:
 - `opacity(0..1)` — multiply alpha
 - `round(radius)` — rounded corner clip (`round(999)` for circle/pill)
 - `grayscale()` — desaturate
-- `fade(top|bottom|left|right, span [, #hex])` — smoothstep edge fade (alpha feather without `#hex`, color scrim gradient with `#hex`)
-- `glass([radius])` — frosted glass blur of pixels beneath node (default `16`)
-- `shadow([dx, dy, blur, #hex])` — soft drop shadow behind node (default `0, 12, 24, #0000005a`)
-- `grain([strength])` — subtle deterministic film grain (default `0.035`)
+- `fade(top|bottom|left|right, span [, #hex])` — IGN-dithered smoothstep edge fade (alpha feather without `#hex`, color scrim gradient with `#hex`)
+- `glass([radius])` — frosted glass linear-light blur with backdrop vibrancy, micro-frost texture & 1px top-lit specular rim (default `16`)
+- `shadow([dx, dy, blur, #hex])` — physical 2-layer soft drop shadow (contact umbra + ambient penumbra, default `0, 12, 24, #0000005a`)
+- `grain([strength])` — luminance-weighted photographic film grain peaking in midtones (default `0.035`)
 - `duotone(#dark, #light)` — maps luminance between two ink tones
 - `vignette([strength])` — smooth radial lens darkening (default `0.45`)
 - `exposure(ev)` / `contrast(factor)` / `saturate(factor)` / `warmth(-1..1)` / `vibrance(-1..1)` / `levels(b, g, w[, ob, ow])` / `sharpen([amount])` — color grading & sharpening
-- `fill_img("photo.jpg"[, cover|contain|fill])` — fills any node's alpha silhouette (e.g. display text) with a photograph/texture clipping mask
+- `fill_img("photo.jpg"[, cover|contain|fill|canvas[, focus]])` — fills any node's alpha silhouette with a photograph/texture clipping mask (`canvas` aligns 1:1 with a full-bleed `fit=cover` background using matching `focus` for seamless chromatic/tonal darkroom apertures)
 - `mask(circle|arch|pill)` — geometric alpha masking
 - `mask_img("mask.png"[, invert])` — external depth/cutout mask for 3-layer subject-over-text sandwiches
 - `chroma_key(#hex[, tol[, feather]])` — edge-feathered solid-backdrop keying with spill suppression
@@ -85,7 +87,7 @@ Chainable left-to-right on `img`, `rect`, `col`, `row`, or `text`:
 - `gradient_map(#dark, #mid, #light)` — multi-stop luminance color grading
 - `glow([radius[, #hex]])` — silhouette-accurate outer glow (Screen blended behind text or cutouts)
 - `frame(mac|browser|phone[, #bg])` — restrained device/window framing for screenshots
-- `scrim(auto|0..1)` — (on `text`) paints minimum dark/light rounded scrim behind text when WCAG contrast is too low
+- `scrim(auto|0..1)` — (on `text`) paints soft Gaussian-feathered, backdrop-harmonized atmospheric veil behind text when WCAG contrast is too low
 
 ## Visual & Aesthetic Oracle Rules
 
@@ -97,11 +99,13 @@ Chainable left-to-right on `img`, `rect`, `col`, `row`, or `text`:
 | `blank_or_alpha` | `error` | Single solid color or `>99%` transparent |
 | `missing_glyph` | `error` | Font lacks glyphs (pass `font="/path/to/cjk.ttf"`) |
 | `upscale_blur` | `hint` (`--strict`: `warning`) | Image upscaled `>1.5x` native resolution |
-| `orphan_line` | `hint` (`--strict`: `warning`) | Multi-line headline ends with a tiny orphan line (add `balance`) |
+| `orphan_line` | `hint` (`--strict`: `warning`) | Multi-line headline (`>=24px`) or body (`>=16px`) ends with a tiny orphan/widow line (add `balance` or rephrase) |
 | `tight_edge` | `hint` (`--strict`: `warning`) | Foreground text too close to canvas edge (add `margin`/`pad`) |
 | `flat_hierarchy` | `hint` (`--strict`: `warning`) | All text nodes share similar size & identical weight |
+| `cramped_leading` | `hint` (`--strict`: `warning`) | Multi-line body text (`<=20px`) has tight `line-height < 1.35` |
+| `font_scale_soup` | `hint` (`--strict`: `warning`) | `>=6` distinct font size tiers on one canvas; consolidate to 3–4 deliberate tiers |
 | `box_in_box` | `hint` (`--strict`: `warning`) | Nested box-in-box framing (`>=2` inner boxes or depth `>=3`); remove outer/inner frames |
-| `pill_overload` | `hint` (`--strict`: `warning`) | `>=3` rounded pill badges; replace with wide-tracked small text (`tracking=2.8`) |
+| `pill_overload` | `hint` (`--strict`: `warning`) | `>=3` pill or micro-badge chips; replace with wide-tracked small text (`tracking=2.8`) |
 | `low_whitespace` | `hint` (`--strict`: `warning`) | Foreground elements cover `>68%` of canvas; open up negative space |
 
 ## Recipes

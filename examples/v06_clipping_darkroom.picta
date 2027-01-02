@@ -1,21 +1,31 @@
-# Picta Compositor & Clipping Mask Showcase (1200x675)
-# Photo-filled display typography (`fill_img`), `blend=difference`, and global non-destructive `adjust` layer.
-canvas 1200x675 #0d0f12
-  # Subtle gallery paper split: dark charcoal left, warm alabaster right
-  rect @top-right margin=0 w=460 h=675 bg=#ebe7de decorative
+# Picta v0.6 Darkroom Chromatic Aperture Showcase (1200x675)
+# 1:1 canvas-aligned clipping (`fill_img(..., canvas, auto)`), `blend=difference`, and global darkroom `adjust`.
+canvas 1200x675 #090b0d
+  # Full-bleed silver-gelatin monochrome darkroom print (100% of the F1 car clearly visible)
+  img "assets/f1_night_rain.jpg" fit=cover focus=auto | grayscale() | exposure(-0.24) | contrast(1.18) | vignette(0.30) | fade(left, 0.40, #050709f6) | fade(top, 0.22, #07090bc8) | fade(bottom, 0.18, #07090bd8)
 
-  # Giant photo-clipped display typography (fills letters with wet night F1 reflection photo!)
-  text "SPEED" @left margin=56 size=218 font="Helvetica Neue" weight=bold tracking=-4 scale-x=0.88 decorative | fill_img("assets/f1_night_rain.jpg", cover) | contrast(1.18) | sharpen(0.6)
+  # Seamless 1:1 canvas-aligned chromatic exposure aperture cutting across the crimson F1 chassis
+  rect @center w=388 h=540 bg=#ffffff decorative | fill_img("assets/f1_night_rain.jpg", canvas, auto) | exposure(0.24) | saturate(1.48) | contrast(1.14) | sharpen(0.42)
+  # Razor-thin 1px optical ground-glass frame around the aperture (zero rounded capsule/box clutter)
+  rect @center w=388 h=540 border=#ffffff4a:1 decorative
 
-  # Difference-blended index crossing the light/dark architectural split (auto-inverts cleanly!)
-  text "NIGHT  CIRCUIT  ·  ARCHIVE  06" @top-center margin=38,56 size=12 weight=bold tracking=3.5 blend=difference color=#f4f3ef decorative
+  # Difference-blended darkroom exposure index cleanly above the F1 T-cam inside the aperture
+  text "EV +0.48  ·  1:1 CANVAS APERTURE" @top-center margin=80,0 size=10 weight=bold tracking=3.2 blend=difference color=#f4f3ef decorative
 
-  # Quiet editorial copy seated in right alabaster column
-  col @right margin=56 w=348 gap=16
-    text "把光影直接灌进字形" size=34 serif light tracking=1 line-height=1.28 color=#18181b
-    text "Clipping masks (`fill_img` / `clip-prev`), `blend=difference`, and a single global `adjust` layer tie typography and photography onto one archival print." size=14 weight=light line-height=1.7 color=#52525b
+  # Top gallery folio
+  row @top-center margin=28,48 w=1104 justify=between align=center
+    text "DARKROOM  APERTURE  ·  STUDY  06" size=11 weight=medium tracking=3.2 color=#e4e4e7
+    text "SILVER GELATIN  /  CHROMATIC  WINDOW" size=11 weight=medium tracking=2.8 color=#d4d4d8
 
-  text "PICTA  ·  CLIPPING + COMPOSITOR + TWEAK" @bottom-left margin=36,56 size=11 weight=medium tracking=2.6 color=#a1a1aa
+  # Quiet editorial title & note anchored in the deepened upper-left shadow (clear of tyres & aperture)
+  col @top-left margin=82,48 w=232 gap=14
+    text "暗房\n显影窗" size=48 serif weight=light tracking=3 line-height=1.22 color=#f5f3ee
+    text "1:1 画布对齐剪贴蒙版，在银盐黑白底片上直接裁出一道彩色显影光窗。" size=14 weight=regular line-height=1.7 color=#f7f6f2
 
-  # Global non-destructive adjustment layer unifying the entire composition (matte film levels + vibrance + micro-grain)
-  adjust | levels(0.01, 1.0, 0.99, 0.025, 0.975) | vibrance(0.15) | grain(0.014)
+  # Bottom archival colophon
+  row @bottom-center margin=26,48 w=1104 justify=between align=center
+    text "PICTA  ·  DARKROOM  +  CANVAS  CLIPPING" size=10 weight=medium tracking=2.8 color=#cbd5e1
+    text "PLATE  06  ·  35MM  GRAIN" size=10 weight=medium tracking=2.8 color=#cbd5e1
+
+  # Global non-destructive darkroom unification pass (velvety luminance-weighted film grain)
+  adjust | levels(0.01, 1.0, 0.99, 0.015, 0.985) | grain(0.015)
