@@ -221,7 +221,7 @@ pub fn build_scaffold_styled(
             let bottom_light = rep
                 .zones
                 .get("bottom-left")
-                .map(|v| v.text_color == "#111111")
+                .map(|v| v.text_color != "#ffffff")
                 .unwrap_or(false);
             let img_line = if bottom_light {
                 format!("  img \"{safe_ref}\" fit=cover focus=auto")
