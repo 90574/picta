@@ -218,10 +218,20 @@ pub fn build_scaffold_styled(
                 .get(anchor.trim_start_matches('@'))
                 .map(|v| v.text_color)
                 .unwrap_or("#ffffff");
+            let bottom_light = rep
+                .zones
+                .get("bottom-left")
+                .map(|v| v.text_color == "#111111")
+                .unwrap_or(false);
+            let img_line = if bottom_light {
+                format!("  img \"{safe_ref}\" fit=cover focus=auto")
+            } else {
+                format!("  img \"{safe_ref}\" fit=cover focus=auto | fade(bottom, 0.24, {dark_hex}88)")
+            };
             let dsl = [
                 "# Scaffold inferred by `picta probe --scaffold=vertical` (editable starting point)".to_string(),
                 format!("canvas {cw}x{ch} {dark_hex}"),
-                format!("  img \"{safe_ref}\" fit=cover focus=auto | fade(bottom, 0.24, {dark_hex}88)"),
+                img_line,
                 format!("  text \"竖排标题\\n「副题」\" {anchor} margin={pad_y},{pad_x} size={head_sz} serif light vertical tracking=8 line-height=1.55 color={title_col}"),
                 format!("  text \"2026 · 地点或落款\" @bottom-left margin={pad_y},{pad_x} size=14 weight=light tracking=1.8 color=auto"),
             ]
