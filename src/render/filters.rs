@@ -1333,7 +1333,10 @@ mod tests {
         use image::{Rgba, RgbaImage};
 
         // Write a deterministic non-square gradient test PNG so cover crop + focus=bottom is nontrivial.
-        let tmp = std::env::temp_dir().join("picta_test_fill_img_canvas.png");
+        let tmp = std::env::temp_dir().join(format!(
+            "picta_test_fill_img_canvas_{}.png",
+            std::process::id()
+        ));
         let mut src = RgbaImage::new(240, 180);
         for (x, y, p) in src.enumerate_pixels_mut() {
             *p = Rgba([

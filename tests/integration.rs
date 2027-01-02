@@ -1553,4 +1553,48 @@ canvas 600x300 #ffffff
             );
         }
     }
+
+    #[test]
+    fn deterministic_render_and_golden_pixel_hash() {
+        fn fnv1a64(bytes: &[u8]) -> u64 {
+            let mut h: u64 = 0xcbf29ce484222325;
+            for &b in bytes {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            h
+        }
+
+        let mut fc = FontCtx::new();
+        // 1) Rich scene must be byte-for-byte repeatable across invocations
+        let rich_dsl = r#"
+canvas 320x180 grad(#0f172a, #1e293b, 135deg)
+  col @center w=260 pad=16 gap=8 bg=#ffffff14 r=10 | shadow(12, 0.25)
+    text "PICTA DETERMINISM" size=20 bold color=#f8fafc
+    text "Repeat renders must match pixel-for-pixel." size=12 color=#cbd5e1
+"#;
+        let (_, pm1) =
+            picta::execute_dsl_pixmap(rich_dsl, Path::new("."), &mut fc, RunOptions::default())
+                .unwrap();
+        let (_, pm2) =
+            picta::execute_dsl_pixmap(rich_dsl, Path::new("."), &mut fc, RunOptions::default())
+                .unwrap();
+        assert_eq!(pm1.data(), pm2.data(), "repeated render must be bit-identical");
+
+        // 2) Font-free integer geometry + QR golden hash (cross-OS & --no-default-features safe)
+        let golden_dsl = r#"
+canvas 160x120 #101828
+  rect @top-left margin=12,16 w=56 h=36 bg=#38bdf8
+  rect @bottom-right margin=12,16 w=40 h=24 bg=#f43f5e
+  qr "https://picta.dev" @top-right margin=12,16 w=56 h=56 color=#f8fafc bg=#1e293b
+"#;
+        let (_, gpm) =
+            picta::execute_dsl_pixmap(golden_dsl, Path::new("."), &mut fc, RunOptions::default())
+                .unwrap();
+        let hash = fnv1a64(gpm.data());
+        assert_eq!(
+            hash, 0x1bdf_8d81_e0c2_0b27,
+            "golden pixel hash mismatch: got 0x{hash:016x}"
+        );
+    }
 }

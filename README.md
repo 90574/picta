@@ -1,6 +1,6 @@
 # Picta
 
-A **pure-Rust single-binary 2D typography, composition & motion engine** (zero external runtime apps) with a deterministic **Visual & Aesthetic Oracle** — built for AI coding agents.
+A **pure-Rust single-binary 2D typography, composition & motion engine** (no ImageMagick or headless browser; optional `ffmpeg` for video export) with a deterministic **Visual & Aesthetic Oracle** — built for AI coding agents.
 
 Image generators excel at lighting and texture, but break Chinese/Latin typography and require re-rolling on every text edit. Picta is the deterministic **typography & finishing layer**: pass a real photograph or clean backdrop, compile a compact indent+pipe DSL into PNG/JPG/WebP in milliseconds, and get a `<200`-token diagnostic JSON so agents self-correct without guessing pixel coordinates.
 
@@ -27,7 +27,7 @@ Image generators excel at lighting and texture, but break Chinese/Latin typograp
 
 ## Installation Guide / 安装指南
 
-No ImageMagick, no Node.js, no headless browser.
+No ImageMagick, no Node.js, no headless browser (`ffmpeg` is optional and only needed for `picta animate` MP4/WebM/GIF export; pass explicit `font="/path/to.ttf"` for cross-OS pixel determinism and headless Linux CJK).
 
 ### Option 1: Prebuilt binary (No Rust required)
 Download the single native binary for macOS (`aarch64` / `x86_64`), Linux, or Windows from [GitHub Releases](https://github.com/90574/picta/releases), unpack, and place `picta` on your `PATH`.
@@ -48,7 +48,7 @@ cargo build --release
 # Optional: install into ~/.cargo/bin
 cargo install --path .
 
-# Optional bare build without embedded fallback font (~3.2 MiB):
+# Optional bare build without embedded fallback font (~3.2 MiB; requires system fonts or explicit font="/path/to.ttf"):
 cargo build --release --no-default-features
 ```
 
@@ -99,7 +99,7 @@ Picta exposes **4 minimal tools** (`render`, `inspect`, `probe`, `tweak`) over s
   "mcpServers": {
     "picta": {
       "command": "picta",
-      "args": ["mcp"]
+      "args": ["mcp", "--root", "/path/to/workspace"]
     }
   }
 }
@@ -146,9 +146,9 @@ canvas poster #d8dce0
 - **Image-Harmonized Oklab Palette**: `palette(dominant|accent|dark|light[, alpha])` extracts cohesive tones in perceptual Oklab space directly from the photograph into any color slot
 - **Print, Kinetic & Display Typography**: mixed **CJK+Latin script pairing**, automatic **Pangu spacing** & **Mojikumi punctuation compression** (opt-out `raw`), optical size-aware default `line-height`, `vertical` right-to-left CJK columns with optical bbox centering, `serif`, multi-level `weight`, `tracking`, `balance`, Oklab gradient text `color=grad(...)`, photo-filled & 1:1 canvas-aligned clipping mask `fill_img("photo.jpg"[, cover|contain|fill|canvas[, focus]])`, sibling `clip-prev`, O(W·H) EDT `outline`/`stroke`, 11 blend modes, `rotate`, `skew`, `scale-x`, `decorative` depth layers, inline `**accent**` & `==highlight==`, `color=auto`, `fit`, and soft Gaussian-feathered `| scrim(auto)` *(for cross-OS pixel determinism or CJK on headless Linux without system CJK fonts, pass explicit `font="/path/to/font.ttf"`)*
 - **Oklab Compositor & Darkroom Pipeline**: modular `src/render/` engine with Oklab perceptual gradients + IGN 1-LSB dithering, LUT-fused darkroom grading (`exposure` with filmic highlight rolloff, `levels`, filmic `contrast`, `saturate`, `warmth`, `vibrance`, `duotone`, `gradient_map`), luminance-weighted photographic `grain`, physical 2-layer `shadow`, vibrant specular `glass`, pixel-snapped 1px hairlines, alpha-safe `sharpen`/`chromatic`, O(W·H) `rim_light`, bilinear linear-light `motion_blur`, `chroma_key`, `mask`/`mask_img`, `glow`, `frame`, `vignette`, `halftone`
-- **Lean Pure-Rust Motion Engine (`picta animate`)**: multi-scene `timeline` / `scene` DSL with layout-once per scene fast path, analytical damped `spring(k,c[,m])` & `cubic-bezier(...)` easing, `stagger`, Ken Burns camera, centered-shutter linear-light motion blur, scene-aware `--storyboard N` & `--at` Oracle QA, and parallel `ffmpeg` stdin piping (`.mp4`/`.webm`/`.gif`)
+- **Lean Pure-Rust Motion Engine (`picta animate`)**: multi-scene `timeline` / `scene` DSL with layout-once per scene fast path, analytical damped `spring(k,c[,m])` & `cubic-bezier(...)` easing, `stagger`, Ken Burns camera, centered-shutter linear-light motion blur, scene-aware `--storyboard N` & `--at` Oracle QA, and optional `ffmpeg` stdin piping (`.mp4`/`.webm`/`.gif`; PNG sequences & storyboards need no `ffmpeg`)
 - **Reference Scaffold (`probe --scaffold`)**: deterministically infers palette, quiet zones, and editable Picta DSL skeletons (`auto`, `vertical`, `cinema`) with 0 vision tokens
-- **Performance & Footprint**: compact stripped single binary (~3.3 MiB, 6 direct Rust crates, zero external runtime apps, `panic=abort`, subsetted fallback font, linear-light reusable-buffer Gaussian blur, cached decoded/fitted/filtered/probe/energy layers, parallel `--jobs` batch & motion rendering, automatic `Rgb8` opaque PNGs)
+- **Performance & Footprint**: compact stripped single binary (~3.3 MiB, 6 direct Rust crates, no ImageMagick or browser runtime, `panic=abort`, subsetted fallback font, linear-light reusable-buffer Gaussian blur, cached decoded/fitted/filtered/probe/energy layers, parallel `--jobs` batch & motion rendering, automatic `Rgb8` opaque PNGs)
 
 ### Measured Release Performance (Apple Silicon)
 

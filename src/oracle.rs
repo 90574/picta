@@ -796,9 +796,6 @@ fn check_blank_or_alpha(pm: &Pixmap, diags: &mut Vec<Diagnostic>) {
     }
 }
 
-#[allow(dead_code)]
-fn _rect_unused(_: RectF) {}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;

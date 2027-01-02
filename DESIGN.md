@@ -1,4 +1,4 @@
-# Picta — Design Spec (v0.9)
+# Picta — Design Spec (v0.8)
 
 A pure-Rust, single-binary 2D composition, layout & motion engine built for AI agents.
 
@@ -8,7 +8,7 @@ Instead of wrapping ImageMagick or Chromium, Picta compiles a compact indent+pip
 
 ## 1. Design Principles
 
-1. **Zero external runtime**: Single native binary (~3.3 MiB), <30 ms cold start, deterministic across macOS/Linux/Windows. No ImageMagick, no headless browser.
+1. **Minimal runtime footprint**: Single native binary (~3.3 MiB), no ImageMagick or headless browser (`ffmpeg` optional only for `animate` video export). Deterministic layout and pixel output across macOS/Linux/Windows when fonts are pinned via `font="/path/to.ttf"`.
 2. **Token-minimal DSL**: Indented blocks for `col`/`row` Flexbox containers, inline `|` pipes for filters, `@anchor` for overlays. No manual pixel arithmetic.
 3. **Deterministic layout**: Delegates box math to `taffy` (Flexbox) + explicit canvas anchors. The renderer knows exact bounding boxes for every node.
 4. **Stateless fast loop**: Sub-100 ms full re-render beats stateful session/transaction machinery. Edit DSL → `render` → read diagnostics → fix.
@@ -57,7 +57,7 @@ canvas 1200x630 #0f172a
 ### Templates, Multi-Page & Motion Timelines
 - Top-level `let key = value` declares defaults; `{{key}}` and `{{key|default}}` expand before `palette(...)` resolution, overridable by `--var key=value`, batch rows, or MCP `vars`.
 - Separate multiple pages with `---` (or repeated top-level `canvas ...` lines); pass `--contact-sheet sheet.png` to generate a numbered overview grid.
-- Multi-scene motion timelines (`timeline WxH fps=30 [shutter=0.5] [samples=4]` + `scene <dur>s [transition=cut|crossfade|slide-*|zoom-*] [camera=pan|zoom|ken-burns]` + per-node `in=t0..t1`, `anim=fade|rise|drop|slide-*|pop|zoom|spin|wipe-right`, `exit=...`, `ease=...|cubic-bezier(...)|spring(k,c[,m])`, `stagger=<sec>`) use a layout-once per scene fast path, parallel frame rendering, centered-shutter linear-light motion blur, `--at` / `--storyboard N` QA, and zero-dependency `ffmpeg` stdin piping (`.mp4`/`.webm`/`.gif`).
+- Multi-scene motion timelines (`timeline WxH fps=30 [shutter=0.5] [samples=4]` + `scene <dur>s [transition=cut|crossfade|slide-*|zoom-*] [camera=pan|zoom|ken-burns]` + per-node `in=t0..t1`, `anim=fade|rise|drop|slide-*|pop|zoom|spin|wipe-right`, `exit=...`, `ease=...|cubic-bezier(...)|spring(k,c[,m])`, `stagger=<sec>`) use a layout-once per scene fast path, parallel frame rendering, centered-shutter linear-light motion blur, `--at` / `--storyboard N` QA, and optional `ffmpeg` stdin piping (`.mp4`/`.webm`/`.gif`).
 
 ### Semantic Anchors (`@anchor`)
 
